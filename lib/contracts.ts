@@ -196,6 +196,59 @@ export function isOnline(lastSeen: number | undefined, now = Date.now()) {
   return typeof lastSeen === "number" && now - lastSeen < 60_000 && now - lastSeen > -60_000;
 }
 
+export function parseRobloxServerLink(raw: string): { placeId: string; jobId: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { placeId: "", jobId: "" };
+  let text = trimmed;
+  try {
+    text = decodeURIComponent(trimmed);
+  } catch {}
+
+  const shareMatch = text.match(/\/share\?[^#\s]*\bcode=([A-Za-z0-9]{6,58})/i);
+  const placeMatch =
+    text.match(/\/games\/(\d{1,20})/i) ??
+    text.match(/[?&]placeId=(\d{1,20})/i) ??
+    text.match(/placeId[=:](\d{1,20})/i);
+  const codeMatch =
+    text.match(/[?&](?:privateServerLinkCode|linkCode)=([A-Za-z0-9-]{6,64})/i) ??
+    text.match(/[?&](?:gameInstanceId|jobId)=([A-Za-z0-9-]{1,64})/i);
+
+  if (shareMatch) {
+    return {
+      placeId: placeMatch ? placeMatch[1].slice(0, 20) : "",
+      jobId: `share-${shareMatch[1]}`.slice(0, 64),
+    };
+  }
+  if (placeMatch || codeMatch) {
+    return {
+      placeId: placeMatch ? placeMatch[1].slice(0, 20) : "",
+      jobId: codeMatch ? codeMatch[1].replace(/[^A-Za-z0-9-]/g, "").slice(0, 64) : "",
+    };
+  }
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)) {
+    return { placeId: "", jobId: trimmed.slice(0, 64) };
+  }
+  const digits = trimmed.replace(/\D/g, "").slice(0, 20);
+  return { placeId: digits, jobId: "" };
+}
+
+export function formatRobloxTarget(placeId: string, jobId: string): string {
+  const p = placeId.trim();
+  const j = jobId.trim();
+  if (j.startsWith("share-") && j.length > 6) {
+    const base = `Link Share (${j.slice(6, 14)}…)`;
+    return p ? `Place ${p} · ${base}` : base;
+  }
+  if (!p) return "";
+  if (j && /^\d{10,64}$/.test(j)) {
+    return `Place ${p} · VIP (${j.slice(0, 6)}…)`;
+  }
+  if (j) {
+    return `Place ${p} · Job ${j.slice(0, 8)}`;
+  }
+  return `Place ${p}`;
+}
+
 export function ownedBy(device: { meta?: { ownerUid?: string } } | null, uid: string) {
   return Boolean(device?.meta?.ownerUid && device.meta.ownerUid === uid);
 }

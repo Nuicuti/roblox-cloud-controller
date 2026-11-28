@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { commandSchema, DEFAULT_REJOIN_CONFIG, ownedBy, isOnline, suggestGrid } from '../lib/contracts.ts';
+import { commandSchema, DEFAULT_REJOIN_CONFIG, ownedBy, isOnline, suggestGrid, parseRobloxServerLink, formatRobloxTarget } from '../lib/contracts.ts';
 
 test('accepts supported grid command and smart preset helper', () => {
   assert.equal(commandSchema.parse({ action: 'grid', rows: 2, cols: 3, gap: 6, top: 32, bottom: 36 }).cols, 3);
@@ -33,6 +33,24 @@ test('accepts rejoin config, rejoin commands, and global roblox / 6 clones', () 
   assert.equal(commandSchema.parse({ action: 'trim_ram' }).action, 'trim_ram');
   assert.equal(commandSchema.parse({ action: 'optimize_ram', fpsCap: 15, lowGraphics: true }).fpsCap, 15);
   assert.equal(commandSchema.parse({ action: 'self_update' }).action, 'self_update');
+});
+
+test('parses Roblox Place URLs, privateServerLinkCode, gameInstanceId, and Share links', () => {
+  assert.deepEqual(parseRobloxServerLink('2809202155'), { placeId: '2809202155', jobId: '' });
+  assert.deepEqual(parseRobloxServerLink('https://www.roblox.com/games/2809202155/Your-Bizarre-Adventure'), { placeId: '2809202155', jobId: '' });
+  assert.deepEqual(
+    parseRobloxServerLink('https://www.roblox.com/games/2809202155/Game?privateServerLinkCode=12345678901234567890'),
+    { placeId: '2809202155', jobId: '12345678901234567890' },
+  );
+  assert.deepEqual(
+    parseRobloxServerLink('https://www.roblox.com/games/start?placeId=1730877806&gameInstanceId=abc-123-def'),
+    { placeId: '1730877806', jobId: 'abc-123-def' },
+  );
+  assert.deepEqual(
+    parseRobloxServerLink('https://www.roblox.com/share?code=9f8e7d6c5b4a3210&type=Server'),
+    { placeId: '', jobId: 'share-9f8e7d6c5b4a3210' },
+  );
+  assert.equal(formatRobloxTarget('', 'share-9f8e7d6c5b4a3210'), 'Link Share (9f8e7d6c…)');
 });
 
 test('cannot submit remote shell or an arbitrary app package', () => {

@@ -31,7 +31,14 @@ object ConfigLimits {
     fun buildRobloxUri(placeId: String, jobId: String = ""): String {
         val p = placeId.trim()
         val j = jobId.trim()
+        if (j.startsWith("share-") && Regex("""^share-[A-Za-z0-9]{6,58}$""").matches(j)) {
+            val code = j.removePrefix("share-")
+            return "https://www.roblox.com/share?code=$code&type=Server"
+        }
         if (p.isEmpty() || !Regex("""^\d{1,20}$""").matches(p)) return ""
+        if (j.isNotEmpty() && Regex("""^\d{10,64}$""").matches(j)) {
+            return "roblox://placeId=$p&linkCode=$j"
+        }
         if (j.isNotEmpty() && Regex("""^[A-Za-z0-9-]{1,64}$""").matches(j)) {
             return "roblox://placeId=$p&gameInstanceId=$j"
         }

@@ -49,7 +49,9 @@ import {
   type Profile,
   type RejoinConfig,
   type Result,
+  formatRobloxTarget,
   isOnline,
+  parseRobloxServerLink,
   suggestGrid,
 } from "@/lib/contracts";
 import { sealAccounts } from "@/lib/seal";
@@ -169,6 +171,7 @@ export default function Dashboard() {
   const [optDirty, setOptDirty] = useState(false);
   const [showRejoinAdvanced, setShowRejoinAdvanced] = useState(false);
   const [showExtraBatch, setShowExtraBatch] = useState(false);
+  const [serverQuickInput, setServerQuickInput] = useState("");
 
   const current = devices.find(d => d.id === selected) ?? devices[0];
   const profiles = Object.values(current?.telemetry?.profiles ?? {}).sort((a, b) =>
@@ -190,13 +193,26 @@ export default function Dashboard() {
       setRows(next.rows);
       setCols(next.cols);
     }
-  }, [current?.id]);
+  }, [current?.id, current?.telemetry?.grid?.rows, current?.telemetry?.grid?.cols]);
 
   useEffect(() => {
     if (!rejoinDirty && current?.telemetry?.rejoinConfig) {
-      setRejoinDraft(current.telemetry.rejoinConfig);
+      const cfg = current.telemetry.rejoinConfig;
+      setRejoinDraft(cfg);
+      if (cfg.jobId.startsWith("share-")) {
+        setServerQuickInput(`https://www.roblox.com/share?code=${cfg.jobId.slice(6)}&type=Server`);
+      } else if (cfg.placeId && cfg.jobId) {
+        setServerQuickInput(
+          /^\d{10,64}$/.test(cfg.jobId)
+            ? `https://www.roblox.com/games/${cfg.placeId}?privateServerLinkCode=${cfg.jobId}`
+            : `https://www.roblox.com/games/start?placeId=${cfg.placeId}&gameInstanceId=${cfg.jobId}`,
+        );
+      } else {
+        setServerQuickInput(cfg.placeId || "");
+      }
     } else if (!rejoinDirty && current?.telemetry) {
       setRejoinDraft({ ...DEFAULT_REJOIN_CONFIG, enabled: Boolean(current.telemetry.watch) });
+      setServerQuickInput("");
     }
   }, [current?.id, current?.telemetry, rejoinDirty]);
 
@@ -297,15 +313,19 @@ export default function Dashboard() {
   };
   const blocked = pending || demo || !current || !online;
   const activePlaceId = rejoinDraft.placeId || current?.telemetry?.rejoinConfig?.placeId || "";
+  const activeJobId = rejoinDraft.jobId || current?.telemetry?.rejoinConfig?.jobId || "";
+  const activeTargetLabel = formatRobloxTarget(activePlaceId, activeJobId);
 
-  function parsePlaceIdInput(raw: string): string {
-    const trimmed = raw.trim();
-    const urlMatch =
-      trimmed.match(/\/games\/(\d{1,20})/i) ??
-      trimmed.match(/[?&]placeId=(\d{1,20})/i) ??
-      trimmed.match(/placeId[=:](\d{1,20})/i);
-    if (urlMatch) return urlMatch[1];
-    return trimmed.replace(/\D/g, "").slice(0, 20);
+  function applyServerLinkInput(raw: string, keepJobIdOnPlainPlace = false) {
+    setRejoinDirty(true);
+    setServerQuickInput(raw);
+    const parsed = parseRobloxServerLink(raw);
+    const isUrl = /roblox\.com\/|roblox:\/\//i.test(raw);
+    setRejoinDraft(prev => ({
+      ...prev,
+      placeId: parsed.placeId,
+      jobId: parsed.jobId || (isUrl || !keepJobIdOnPlainPlace ? "" : prev.jobId),
+    }));
   }
 
   async function saveRejoinConfig(nextConfig: RejoinConfig = rejoinDraft) {
@@ -1201,7 +1221,7 @@ export default function Dashboard() {
                       className="rejoin-panel"
                       onSubmit={event => {
                         event.preventDefault();
-                        void runOneClickRejoin();
+                        if (!blocked) void saveRejoinConfig(rejoinDraft);
                       }}
                     >
                       <div className="rejoin-header">
@@ -1214,8 +1234,8 @@ export default function Dashboard() {
                               Auto-rejoin loop <span className="status-pill blue">ALL CLONES</span>
                             </h3>
                             <p>
-                              Nhập Place ID (hoặc dán link Roblox) rồi bấm 1 nút Rejoin tất cả bên dưới; không dùng
-                              auto-solve CAPTCHA.
+                              Dán link server Roblox (link game, link VIP hoặc link Share) rồi bấm <b>Xác nhận server</b>;
+                              bật Auto-rejoin sẽ tự động xếp lưới.
                             </p>
                           </div>
                         </div>
@@ -1235,24 +1255,44 @@ export default function Dashboard() {
                         </button>
                       </div>
 
+                      <label style={{ marginBottom: 8 }}>
+                        Dán nhanh Link server Roblox (tự tách Place ID + Code server VIP / Share)
+                        <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+                          <input
+                            value={serverQuickInput}
+                            onChange={e => applyServerLinkInput(e.target.value, false)}
+                            placeholder="https://www.roblox.com/games/... hoặc https://www.roblox.com/share?code=...&type=Server"
+                            style={{ marginTop: 0, flex: 1 }}
+                          />
+                          <button
+                            type="submit"
+                            className={rejoinDirty ? "primary compact" : "secondary compact"}
+                            disabled={blocked}
+                            style={{ whiteSpace: "nowrap" }}
+                          >
+                            <Check size={14} /> Xác nhận
+                          </button>
+                        </div>
+                      </label>
+
                       <div className="rejoin-target-grid">
                         <label>
-                          Place ID (hoặc dán link game Roblox)
+                          Place ID
                           <input
                             value={rejoinDraft.placeId}
                             pattern="\d{0,20}"
-                            placeholder="Ví dụ: 1730877806 hoặc dán link Roblox"
+                            placeholder="Ví dụ: 2809202155"
                             onChange={e => {
                               setRejoinDirty(true);
                               setRejoinDraft(prev => ({
                                 ...prev,
-                                placeId: parsePlaceIdInput(e.target.value),
+                                placeId: parseRobloxServerLink(e.target.value).placeId,
                               }));
                             }}
                           />
                         </label>
                         <label>
-                          Job ID / Server ID (Tùy chọn)
+                          Job ID / VIP Code / Share Code (Tùy chọn)
                           <input
                             value={rejoinDraft.jobId}
                             maxLength={64}
@@ -1268,11 +1308,26 @@ export default function Dashboard() {
                         </label>
                       </div>
 
-                      <button type="submit" className="primary full" disabled={blocked || !profiles.length}>
-                        <RotateCcw size={16} /> Rejoin tất cả{rejoinDraft.placeId ? ` vào ${rejoinDraft.placeId}` : ""}
-                      </button>
-                      <p className="muted" style={{ fontSize: 11, marginTop: -8 }}>
-                        1 nút làm trọn gói: lưu Place ID, bật Auto-rejoin watchdog và đóng/mở lại toàn bộ clone đang bật.
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                        <button
+                          type="submit"
+                          className={rejoinDirty ? "primary full" : "secondary full"}
+                          disabled={blocked}
+                        >
+                          <Check size={16} /> {rejoinDirty ? "Xác nhận link server" : "Đã xác nhận server"}
+                        </button>
+                        <button
+                          type="button"
+                          className="primary full"
+                          disabled={blocked || !profiles.length}
+                          onClick={() => void runOneClickRejoin()}
+                        >
+                          <RotateCcw size={16} /> Rejoin tất cả{activeTargetLabel ? ` (${activeTargetLabel})` : ""}
+                        </button>
+                      </div>
+                      <p className="muted" style={{ fontSize: 11, marginTop: -4 }}>
+                        Điền xong bấm <b>Xác nhận</b> để lưu server (không tắt game đang chạy). Khi bật{" "}
+                        <b>Auto-rejoin</b>, hệ thống tự xếp lưới gọn màn hình.
                       </p>
 
                       <button
@@ -1696,34 +1751,66 @@ export default function Dashboard() {
                         aria-label="Auto-rejoin loop"
                         className={`switch ${current.telemetry?.watch ? "on" : ""}`}
                         disabled={blocked}
-                        onClick={() => issue({ action: "set_watch", enabled: !current.telemetry?.watch })}
+                        onClick={() => {
+                          const nextEnabled = !current.telemetry?.watch;
+                          if (rejoinDirty) {
+                            void saveRejoinConfig({ ...rejoinDraft, enabled: nextEnabled });
+                          } else {
+                            issue({ action: "set_watch", enabled: nextEnabled });
+                          }
+                        }}
+                        title="Bật sẽ tự động xếp lưới và theo dõi auto-rejoin"
                       >
                         <span />
                       </button>
                     </div>
-                    <p className="muted">
-                      {activePlaceId ? (
+                    <form
+                      onSubmit={event => {
+                        event.preventDefault();
+                        if (!blocked) void saveRejoinConfig(rejoinDraft);
+                      }}
+                      style={{ display: "flex", gap: 6, marginTop: 10 }}
+                    >
+                      <input
+                        value={serverQuickInput}
+                        onChange={e => applyServerLinkInput(e.target.value, false)}
+                        placeholder="Dán link server Roblox hoặc Place ID..."
+                        aria-label="Link server hoặc Place ID"
+                        style={{ marginTop: 0, flex: 1, minWidth: 0, padding: "7px 10px", fontSize: 12 }}
+                      />
+                      <button
+                        type="submit"
+                        className={rejoinDirty ? "primary compact" : "secondary compact"}
+                        disabled={blocked}
+                        title="Xác nhận & lưu link server vào máy"
+                        style={{ whiteSpace: "nowrap" }}
+                      >
+                        <Check size={13} /> Xác nhận
+                      </button>
+                    </form>
+                    <p className="muted" style={{ marginTop: 8 }}>
+                      {rejoinDirty ? (
+                        <span style={{ color: "#f2cb73" }}>Chưa lưu — bấm Xác nhận để xác nhận link server mới.</span>
+                      ) : activeTargetLabel ? (
                         <>
-                          Place ID: <b style={{ color: "#dce4f2" }}>{activePlaceId}</b> · Giữ tab online; tự bấm{" "}
-                          <b>Leave</b> khi bị kick để join lại.
+                          Đang chọn: <b style={{ color: "#dce4f2" }}>{activeTargetLabel}</b> · Bật Auto-rejoin sẽ tự
+                          xếp lưới.
                         </>
                       ) : (
-                        <>
-                          Chưa đặt Place ID · Giữ tab online; tự bấm <b>Leave</b> khi bị kick để join lại.
-                        </>
+                        <>Chưa đặt server · Điền link/Place ID rồi bấm Xác nhận; bật Auto-rejoin sẽ tự xếp lưới.</>
                       )}
                     </p>
                     <button
                       className="primary full"
-                      style={{ marginTop: 12 }}
+                      style={{ marginTop: 10 }}
                       disabled={blocked || !profiles.length}
                       onClick={() => void runOneClickRejoin()}
                       title="Giữ nguyên tab đang online; nếu hiện chữ Leave/Disconnected sẽ tự bấm Leave để join lại; tab ở sảnh/tắt sẽ vào game"
                     >
-                      <RotateCcw size={16} /> Rejoin thông minh{activePlaceId ? ` (${activePlaceId})` : ""}
+                      <RotateCcw size={16} /> Rejoin thông minh{activeTargetLabel ? ` (${activeTargetLabel})` : ""}
                     </button>
                     <button className="text-button full freeform-button" onClick={() => setTab("rejoin")}>
-                      <SlidersHorizontal size={14} /> Đổi Place ID / Nâng cao
+                      <SlidersHorizontal size={14} /> Chỉnh Place ID / Nâng cao
                     </button>
                   </section>
 
@@ -1851,8 +1938,11 @@ export default function Dashboard() {
               const password = editPassword;
               const cookie = cleanCookieValue(editCookie);
 
-              const placeId = String(fields.get("placeId") ?? "").replace(/\D/g, "").slice(0, 20);
-              const jobId = String(fields.get("jobId") ?? "").replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+              const rawPlaceInput = String(fields.get("placeId") ?? "");
+              const parsedOwn = parseRobloxServerLink(rawPlaceInput);
+              const placeId = parsedOwn.placeId;
+              const rawJob = String(fields.get("jobId") ?? "").replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+              const jobId = parsedOwn.jobId || rawJob;
 
               const profileUpdate: Profile = {
                 package: editing.package,
@@ -1974,12 +2064,12 @@ export default function Dashboard() {
 
             <div className="section-subhead">Server riêng cho bản này (tùy chọn)</div>
             <label>
-              Place ID riêng
+              Place ID / Link server riêng
               <input
                 name="placeId"
                 defaultValue={editing.placeId ?? ""}
-                maxLength={20}
-                placeholder="Để trống để dùng Place ID chung"
+                maxLength={200}
+                placeholder="Để trống để dùng chung (hoặc dán link server / Place ID)"
               />
             </label>
             <label>

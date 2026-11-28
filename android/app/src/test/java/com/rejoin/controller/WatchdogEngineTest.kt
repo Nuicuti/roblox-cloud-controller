@@ -74,6 +74,9 @@ class WatchdogEngineTest {
         assertFalse(ConfigLimits.isAllowedPackage("com.rejoin.controller"))
         assertEquals("roblox://experiences/start?placeId=1730877806", ConfigLimits.buildRobloxUri("1730877806"))
         assertEquals("roblox://placeId=1730877806&gameInstanceId=abc-123", ConfigLimits.buildRobloxUri("1730877806", "abc-123"))
+        assertEquals("roblox://placeId=2809202155&linkCode=1234567890123456", ConfigLimits.buildRobloxUri("2809202155", "1234567890123456"))
+        assertEquals("https://www.roblox.com/share?code=ab12cd34ef56&type=Server", ConfigLimits.buildRobloxUri("", "share-ab12cd34ef56"))
+        assertEquals("roblox://placeId=1730877806&gameInstanceId=abc-123", ConfigLimits.buildRobloxUri("1730877806", "abc-123"))
 
         assertTrue(AndroidInspector.boundsMatch(RectBounds(6, 32, 634, 350), RectBounds(8, 32, 632, 350)))
         assertFalse(AndroidInspector.boundsMatch(RectBounds(6, 32, 800, 350), RectBounds(6, 32, 634, 350)))
@@ -910,5 +913,53 @@ class WatchdogEngineTest {
         val efMsg = engine.execute(JSONObject().put("action", "enable_freeform"))
         assertTrue(efMsg.contains("tắt khung tự do Android"))
         assertEquals(listOf(false), freeformFlagChanges)
+    }
+
+    @Test
+    fun `enabling auto-rejoin automatically configures grid and arranges running clones without killing them`() {
+        val dir = tempFolder.newFolder("auto-grid-on-watch")
+        val crypto = CryptoStore(dir)
+        val resized = mutableListOf<Pair<String, Boolean>>()
+        val closed = mutableListOf<String>()
+        val dev = object : AndroidDevice {
+            override fun packages() = listOf("premium.nokaA", "premium.nokaB", "premium.nokaC", "premium.nokaD")
+            override fun running(pkg: String) = pkg == "premium.nokaA" || pkg == "premium.nokaB"
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun nativeFloatingSupported(pkgs: Collection<String>) = pkgs.isNotEmpty()
+            override fun freeformSupported() = false
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {}
+            override fun close(pkg: String) { closed.add(pkg) }
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
+                resized.add(pkg to launch)
+                return 1
+            }
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "10"
+        }
+        val engine = WatchdogEngine(storageDir = dir, android = dev, crypto = crypto)
+        engine.scan()
+        assertEquals(null, engine.grid)
+
+        // Confirming server target with Watchdog OFF does not force grid layout yet.
+        val savedCfg = RejoinConfig(enabled = false, placeId = "2809202155", jobId = "1234567890123456")
+        val saveMsg = engine.execute(JSONObject().put("action", "set_rejoin_config").put("config", savedCfg.toJson()))
+        assertTrue(saveMsg.contains("Tắt"))
+        assertEquals(null, engine.grid)
+        assertTrue(resized.isEmpty())
+
+        // Turning Auto-rejoin ON sets optimal 2x2 grid and arranges currently running clones without closing them.
+        val watchMsg = engine.execute(JSONObject().put("action", "set_watch").put("enabled", true))
+        assertTrue(watchMsg.contains("2×2"))
+        assertEquals(GridSettings(rows = 2, cols = 2, gap = 4, top = 24, bottom = 44), engine.grid)
+        assertTrue(closed.isEmpty())
+        assertEquals(listOf("premium.nokaA" to false, "premium.nokaB" to false), resized)
     }
 }

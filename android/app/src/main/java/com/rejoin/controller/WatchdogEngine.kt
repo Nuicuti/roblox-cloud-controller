@@ -78,6 +78,7 @@ class WatchdogEngine(
             "close",
             "rejoin",
             "fullscreen",
+            "minimize",
             "retile",
             "grid",
             "restore_windowing",
@@ -241,9 +242,52 @@ class WatchdogEngine(
     private fun effectiveConfig(): RejoinConfig = rejoinConfig.copy(enabled = watch)
 
     private fun effectiveTarget(p: CloneProfile, cfg: RejoinConfig): Pair<String, String> {
-        val placeId = p.placeId.ifEmpty { cfg.placeId }.trim()
-        val jobId = (if (p.placeId.isNotEmpty()) p.jobId else cfg.jobId).trim()
+        val hasCustomTarget = p.placeId.isNotEmpty() || p.jobId.isNotEmpty()
+        val placeId = (if (hasCustomTarget) p.placeId else cfg.placeId).trim()
+        val jobId = (if (hasCustomTarget) p.jobId else cfg.jobId).trim()
         return placeId to jobId
+    }
+
+    private fun ensureAutoGridOnWatchdogEnable(): String? {
+        val active = profiles.values.filter { it.enabled }.sortedBy { it.slot }
+        if (active.isEmpty()) return null
+        val targetPkgs = active.map { it.packageName }
+        if (!android.nativeFloatingSupported(targetPkgs) && !android.freeformSupported()) {
+            return null
+        }
+        val (w, h) = try {
+            android.displaySize()
+        } catch (_: Exception) {
+            return null
+        }
+        val (sr, sc) = AndroidInspector.suggestGridShape(active.size, w, h)
+        val (barTop, barBottom) = try {
+            android.systemBarInsets()
+        } catch (_: Exception) {
+            24 to 44
+        }
+        val cur = grid
+        val gs = if (cur != null && cur.rows * cur.cols >= active.size) {
+            cur
+        } else {
+            GridSettings(rows = sr, cols = sc, gap = 4, top = barTop, bottom = barBottom)
+        }
+        val capacity = gs.rows * gs.cols
+        val uniqueSlots = active.map { it.slot }.distinct().size
+        if (active.any { it.slot < 1 || it.slot > capacity } || uniqueSlots != active.size) {
+            active.forEachIndexed { idx, p -> p.slot = idx + 1 }
+        }
+        grid = gs
+        return try {
+            val (keptOnline, _) = layout(gs, launch = false)
+            if (keptOnline > 0) {
+                "tự động xếp lưới ${gs.rows}×${gs.cols} ($keptOnline tab đang chạy)"
+            } else {
+                "đặt sẵn lưới ${gs.rows}×${gs.cols}"
+            }
+        } catch (_: Exception) {
+            "đặt sẵn lưới ${gs.rows}×${gs.cols}"
+        }
     }
 
     fun sanitizeBrokenTasks(): Int {
@@ -548,10 +592,16 @@ class WatchdogEngine(
                 health.clear()
                 launchQueue.clear()
                 if (!enabled) launchEpoch.incrementAndGet()
+                val gridNote = if (enabled) ensureAutoGridOnWatchdogEnable() else null
                 saveState()
-                if (enabled) "Đã bật Auto-rejoin." else "Đã tắt Auto-rejoin."
+                if (enabled) {
+                    if (gridNote != null) "Đã bật Auto-rejoin ($gridNote)." else "Đã bật Auto-rejoin."
+                } else {
+                    "Đã tắt Auto-rejoin."
+                }
             }
             "set_rejoin_config" -> {
+                val wasEnabled = watch
                 val cfg = RejoinConfig.fromJsonStrict(command.getJSONObject("config"))
                 rejoinConfig = cfg
                 watch = cfg.enabled
@@ -562,9 +612,21 @@ class WatchdogEngine(
                     h.disconnectSinceMs = null
                     h.socketLostSinceMs = null
                 }
+                val gridNote = if (cfg.enabled && (!wasEnabled || grid == null)) {
+                    ensureAutoGridOnWatchdogEnable()
+                } else {
+                    null
+                }
                 saveState()
-                val target = if (cfg.placeId.isNotEmpty()) "Place ${cfg.placeId}" else "mặc định"
-                "Đã lưu cấu hình Auto-rejoin (${if (cfg.enabled) "Bật" else "Tắt"}, $target)."
+                val target = when {
+                    cfg.placeId.isNotEmpty() && cfg.jobId.isNotEmpty() -> "Place ${cfg.placeId} (${cfg.jobId.take(12)})"
+                    cfg.placeId.isNotEmpty() -> "Place ${cfg.placeId}"
+                    cfg.jobId.startsWith("share-") -> "Server Share (${cfg.jobId.removePrefix("share-").take(8)})"
+                    cfg.jobId.isNotEmpty() -> "Job ${cfg.jobId.take(12)}"
+                    else -> "mặc định"
+                }
+                val gridPart = gridNote?.let { "; $it" } ?: ""
+                "Đã lưu cấu hình Auto-rejoin (${if (cfg.enabled) "Bật" else "Tắt"}, $target$gridPart)."
             }
             "close" -> {
                 val pkg = command.getString("package")
