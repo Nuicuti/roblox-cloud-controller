@@ -52,6 +52,29 @@ data class WindowFrameInfo(
     val shownPos: String?,
 )
 
+enum class NokaBarButton {
+    MINIMIZE,
+    MAXIMIZE_RESTORE,
+    CLOSE,
+}
+
+data class NokaBarLayout(
+    val contentFrame: RectBounds,
+    val barRect: RectBounds,
+    val titleDragPoint: Pair<Int, Int>,
+    val minimizeTap: Pair<Int, Int>,
+    val maximizeTap: Pair<Int, Int>,
+    val closeTap: Pair<Int, Int>,
+)
+
+data class InputWindowSet(
+    val mainFrame: RectBounds?,
+    val titleBar: RectBounds?,
+    val leftBorder: RectBounds?,
+    val rightBorder: RectBounds?,
+    val bottomBorder: RectBounds?,
+)
+
 object AndroidInspector {
     private val HIST_RE = Regex("""\bHist\s+#\d+:\s+ActivityRecord\{""")
     private val TASK_PKG_RE = Regex("""\bu0\s+((?:[A-Za-z][A-Za-z0-9_]*\.)*[A-Za-z0-9_]*(?:noka|roblox|arceus)[A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)/[^\s}]+\s+t(\d+)\b""", RegexOption.IGNORE_CASE)
@@ -305,6 +328,10 @@ object AndroidInspector {
 
             var score = 0L
             if (block.contains("BASE_APPLICATION")) score += 1_000_000L
+            if (block.contains("ActivityNativeMain") || block.contains("ActivityProtocolLaunch")) score += 400_000L
+            if (!block.contains("FLAG_NOT_FOCUSABLE") && !block.contains("0x00020b28") && !block.contains("0x00020b38")) {
+                score += 100_000L
+            }
             if (block.contains("mHasSurface=true")) score += 200_000L
             if (refRect != null) {
                 val rw = (refRect.right - refRect.left).coerceAtLeast(0)
@@ -521,11 +548,18 @@ object AndroidInspector {
         return peers
     }
 
-    private val APP_CLONER_WIN_KEYS = setOf(
+    private val APP_CLONER_CUR_KEYS = setOf(
         "app_cloner_current_window_left",
         "app_cloner_current_window_top",
         "app_cloner_current_window_right",
         "app_cloner_current_window_bottom",
+    )
+
+    private val APP_CLONER_ORIG_KEYS = setOf(
+        "app_cloner_original_window_left",
+        "app_cloner_original_window_top",
+        "app_cloner_original_window_right",
+        "app_cloner_original_window_bottom",
     )
 
     fun parseAppClonerWindowBounds(xml: String?): RectBounds? {
@@ -539,7 +573,15 @@ object AndroidInspector {
         return RectBounds(l, t, r, b)
     }
 
-    fun upsertAppClonerWindowXml(existingXml: String?, left: Int, top: Int, right: Int, bottom: Int): String {
+    fun upsertAppClonerWindowXml(
+        existingXml: String?,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        syncOriginal: Boolean = false,
+    ): String {
+        val dropKeys = if (syncOriginal) APP_CLONER_CUR_KEYS + APP_CLONER_ORIG_KEYS else APP_CLONER_CUR_KEYS
         val keptLines = (existingXml ?: "")
             .lines()
             .map { it.trim() }
@@ -548,14 +590,20 @@ object AndroidInspector {
                     !line.startsWith("<?xml") &&
                     !line.startsWith("<map") &&
                     !line.startsWith("</map") &&
-                    APP_CLONER_WIN_KEYS.none { key -> line.contains("""name="$key"""") }
+                    dropKeys.none { key -> line.contains("""name="$key"""") }
             }
-        val winEntries = listOf(
-            """<int name="app_cloner_current_window_left" value="$left" />""",
-            """<int name="app_cloner_current_window_top" value="$top" />""",
-            """<int name="app_cloner_current_window_right" value="$right" />""",
-            """<int name="app_cloner_current_window_bottom" value="$bottom" />""",
-        )
+        val winEntries = buildList {
+            add("""<int name="app_cloner_current_window_left" value="$left" />""")
+            add("""<int name="app_cloner_current_window_top" value="$top" />""")
+            add("""<int name="app_cloner_current_window_right" value="$right" />""")
+            add("""<int name="app_cloner_current_window_bottom" value="$bottom" />""")
+            if (syncOriginal) {
+                add("""<int name="app_cloner_original_window_left" value="$left" />""")
+                add("""<int name="app_cloner_original_window_top" value="$top" />""")
+                add("""<int name="app_cloner_original_window_right" value="$right" />""")
+                add("""<int name="app_cloner_original_window_bottom" value="$bottom" />""")
+            }
+        }
         return buildString {
             appendLine("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>")
             appendLine("<map>")
@@ -567,6 +615,141 @@ object AndroidInspector {
             }
             append("</map>")
         }
+    }
+
+    /**
+     * Converts a desired full grid cell `[left, top, right, bottom]` into App Cloner FloatingApp
+     * content bounds so Noka's built-in dark taskbar (`titleBarHeight` tall above content.top)
+     * sits cleanly at `cell.top` below the status bar without overlapping upper grid rows.
+     */
+    fun nativeContentBoundsForCell(cell: RectBounds, titleBarHeight: Int = 36, minContentHeight: Int = 80): RectBounds {
+        val barH = titleBarHeight.coerceIn(24, 96)
+        val contentTop = maxOf(cell.top + barH, barH)
+        val contentBottom = maxOf(cell.bottom, contentTop + minContentHeight)
+        return RectBounds(
+            left = cell.left.coerceAtLeast(0),
+            top = contentTop,
+            right = maxOf(cell.right, cell.left.coerceAtLeast(0) + 160),
+            bottom = contentBottom,
+        )
+    }
+
+    fun computeNokaBarLayout(
+        contentFrame: RectBounds,
+        titleBarHeight: Int = 36,
+        minBarY: Int = 18,
+    ): NokaBarLayout {
+        val barH = titleBarHeight.coerceIn(28, 96)
+        val slot = barH
+        val barTop = (contentFrame.top - barH).coerceAtLeast(0)
+        val barBottom = maxOf(contentFrame.top, barTop + 20)
+        val safeBarTop = maxOf(barTop, minBarY)
+        val centerY = if (barBottom > safeBarTop) {
+            (safeBarTop + barBottom) / 2
+        } else {
+            (barTop + barBottom) / 2
+        }.coerceAtLeast(maxOf(minBarY, 4))
+        val width = (contentFrame.right - contentFrame.left).coerceAtLeast(80)
+        val closeX = (contentFrame.right - slot / 2).coerceIn(contentFrame.left + 8, contentFrame.right - 4)
+        val maxX = (contentFrame.right - (slot * 3) / 2).coerceIn(contentFrame.left + 8, maxOf(contentFrame.left + 8, closeX - 24))
+        val minX = (contentFrame.right - (slot * 5) / 2).coerceIn(contentFrame.left + 8, maxOf(contentFrame.left + 8, maxX - 24))
+        val preferredDragX = contentFrame.left + (width * 28 / 100).coerceIn(24, 180)
+        val dragX = preferredDragX.coerceIn(
+            contentFrame.left + 12,
+            maxOf(contentFrame.left + 12, minX - slot),
+        )
+        return NokaBarLayout(
+            contentFrame = contentFrame,
+            barRect = RectBounds(contentFrame.left, barTop, contentFrame.right, barBottom),
+            titleDragPoint = dragX to centerY,
+            minimizeTap = minX to centerY,
+            maximizeTap = maxX to centerY,
+            closeTap = closeX to centerY,
+        )
+    }
+
+    fun parseInputNokaWindows(inputText: String?, pkg: String): InputWindowSet? {
+        if (inputText.isNullOrEmpty()) return null
+        val pkgEsc = Regex.escape(pkg)
+        val pkgLineRe = Regex("""Window\{[^}]*\bu0\s+$pkgEsc/([^'}\s]+)""")
+        val frameRe = Regex("""\bframe=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]""")
+        val touchRe = Regex("""\btouchableRegion=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]""")
+        data class Entry(
+            val activity: String,
+            val frame: RectBounds,
+            val touchable: RectBounds?,
+            val canReceiveKeys: Boolean,
+        )
+        val entries = mutableListOf<Entry>()
+        for (line in inputText.lineSequence()) {
+            val pm = pkgLineRe.find(line) ?: continue
+            if (line.contains("visible=false")) continue
+            val fm = frameRe.find(line) ?: continue
+            val frame = RectBounds(
+                fm.groupValues[1].toInt(),
+                fm.groupValues[2].toInt(),
+                fm.groupValues[3].toInt(),
+                fm.groupValues[4].toInt(),
+            )
+            val touch = touchRe.find(line)?.let { tm ->
+                RectBounds(
+                    tm.groupValues[1].toInt(),
+                    tm.groupValues[2].toInt(),
+                    tm.groupValues[3].toInt(),
+                    tm.groupValues[4].toInt(),
+                )
+            }
+            entries.add(
+                Entry(
+                    activity = pm.groupValues[1],
+                    frame = frame,
+                    touchable = touch,
+                    canReceiveKeys = line.contains("canReceiveKeys=true"),
+                ),
+            )
+        }
+        if (entries.isEmpty()) return null
+
+        val mainEntry = entries.maxByOrNull { e ->
+            val w = (e.frame.right - e.frame.left).coerceAtLeast(0)
+            val h = (e.frame.bottom - e.frame.top).coerceAtLeast(0)
+            var score = 0L
+            if (e.canReceiveKeys) score += 2_000_000L
+            if (e.activity.contains("ActivityNativeMain") || e.activity.contains("ActivityProtocolLaunch")) score += 1_000_000L
+            if (w >= 100 && h >= 80) score += 500_000L
+            score + (w.toLong() * h.toLong()) / 10L
+        } ?: return null
+        val main = mainEntry.frame
+        if (main.right - main.left < 80 || main.bottom - main.top < 60) {
+            return InputWindowSet(mainFrame = null, titleBar = null, leftBorder = null, rightBorder = null, bottomBorder = null)
+        }
+
+        var titleBar: RectBounds? = null
+        var leftBorder: RectBounds? = null
+        var rightBorder: RectBounds? = null
+        var bottomBorder: RectBounds? = null
+        for (e in entries) {
+            if (e === mainEntry) continue
+            val r = e.touchable ?: e.frame
+            val w = r.right - r.left
+            val h = r.bottom - r.top
+            if (titleBar == null && w >= 80 && h in 20..80 && abs(r.bottom - main.top) <= 12 && r.left <= main.left + 20) {
+                titleBar = r
+            } else if (leftBorder == null && e.touchable != null && w in 10..48 && h >= 60 && abs(r.right - main.left) <= 12) {
+                leftBorder = r
+            } else if (rightBorder == null && e.touchable != null && w in 10..48 && h >= 60 && abs(r.left - main.right) <= 12) {
+                rightBorder = r
+            } else if (bottomBorder == null && e.touchable != null && h in 10..48 && w >= 60 && abs(r.top - main.bottom) <= 12) {
+                bottomBorder = r
+            }
+        }
+        return InputWindowSet(
+            mainFrame = main,
+            titleBar = titleBar,
+            leftBorder = leftBorder,
+            rightBorder = rightBorder,
+            bottomBorder = bottomBorder,
+        )
     }
 
     fun parseProcMeminfo(
@@ -700,7 +883,9 @@ interface AndroidDevice {
     fun resetAppClonerWindows(pkgs: Collection<String>) {}
     fun focusPackage(pkg: String) {}
     fun showFullscreen(pkg: String, allPkgs: Collection<String>, placeId: String = "", jobId: String = "") {}
+    fun minimizeProfile(pkg: String) {}
     fun minimizeAll(allPkgs: Collection<String>) {}
+    fun nativeFloatingSupported(pkgs: Collection<String>): Boolean = false
     fun freeformSupported(): Boolean
     fun open(pkg: String, freeform: Boolean = false, placeId: String = "", jobId: String = "")
     fun close(pkg: String)
@@ -711,7 +896,9 @@ interface AndroidDevice {
 
 class RootAndroidDevice(private val context: Context) : AndroidDevice {
     private val uidCache = mutableMapOf<String, Int>()
+    private val nativeFloatingCache = mutableMapOf<String, Boolean>()
     private var flagsEnsured = false
+    private var systemFreeformCleared = false
     private var resizeDiag: String? = null
     @Volatile
     private var cachedDiag: JSONObject? = null
@@ -1262,6 +1449,93 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
 
     private fun switchTaskToFreeform(taskId: Int) = switchTaskWindowingMode(taskId, 5)
 
+    private fun nokaTitleBarHeightPx(): Int =
+        (48f * context.resources.displayMetrics.density).toInt().coerceIn(32, 96)
+
+    private fun inputDump(): String =
+        RootShell.run(listOf("/system/bin/dumpsys", "input"), check = false, timeoutSec = 5).output
+
+    private fun swipeScreen(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 260) {
+        RootShell.run(
+            listOf("/system/bin/input", "swipe", x1.toString(), y1.toString(), x2.toString(), y2.toString(), durationMs.toString()),
+            check = false,
+            timeoutSec = 5,
+        )
+    }
+
+    private fun isNativeFloatingApp(pkg: String): Boolean {
+        nativeFloatingCache[pkg]?.let { return it }
+        if (!ConfigLimits.isAllowedPackage(pkg)) return false
+        val dataDir = "/data/data/$pkg"
+        val qSettings = RootShell.quote("$dataDir/files/cloneSettings.json")
+        val qPref = RootShell.quote("$dataDir/shared_prefs/${pkg}_preferences.xml")
+        val res = RootShell.runRaw(
+            "if grep -qE '\"floatingApp\"[[:space:]]*:[[:space:]]*true' $qSettings 2>/dev/null || " +
+                "grep -q 'app_cloner_current_window_' $qPref 2>/dev/null; then echo YES; else echo NO; fi",
+            check = false,
+            timeoutSec = 3,
+        ).output.trim()
+        val supported = res.contains("YES")
+        nativeFloatingCache[pkg] = supported
+        return supported
+    }
+
+    override fun nativeFloatingSupported(pkgs: Collection<String>): Boolean {
+        val targets = pkgs.filter { ConfigLimits.isAllowedPackage(it) }
+        return targets.isNotEmpty() && targets.all { isNativeFloatingApp(it) }
+    }
+
+    private fun disableSystemFreeformForNoka() {
+        if (systemFreeformCleared) return
+        val cur = RootShell.run(listOf("/system/bin/settings", "get", "global", "enable_freeform_support"), check = false, timeoutSec = 3).output.trim()
+        if (cur == "1") {
+            RootShell.run(listOf("/system/bin/settings", "put", "global", "enable_freeform_support", "0"), check = false, timeoutSec = 3)
+            RootShell.run(listOf("/system/bin/settings", "put", "global", "force_resizable_activities", "0"), check = false, timeoutSec = 3)
+            cachedFreeformSupported = null
+            flagsEnsured = false
+        }
+        systemFreeformCleared = true
+    }
+
+    private fun currentNokaWindowSet(pkg: String): InputWindowSet? {
+        val inText = inputDump()
+        val parsed = AndroidInspector.parseInputNokaWindows(inText, pkg)
+        if (parsed?.mainFrame != null) return parsed
+        val wf = windowFrame(pkg)?.frame ?: return parsed
+        return InputWindowSet(
+            mainFrame = wf,
+            titleBar = null,
+            leftBorder = null,
+            rightBorder = null,
+            bottomBorder = null,
+        )
+    }
+
+    private fun tryTapNokaBarButton(pkg: String, button: NokaBarButton, focusFirst: Boolean = true): Boolean {
+        if (focusFirst) {
+            focusPackage(pkg)
+            Thread.sleep(160)
+        }
+        val ws = currentNokaWindowSet(pkg) ?: return false
+        val main = ws.mainFrame ?: return false
+        val titleBarH = nokaTitleBarHeightPx()
+        val (barTop, _) = systemBarInsets()
+        val minBarY = maxOf(barTop.coerceAtLeast(18) + 2, 20)
+        val layout = AndroidInspector.computeNokaBarLayout(main, titleBarHeight = titleBarH, minBarY = minBarY)
+        val tapY = ws.titleBar?.let { tb ->
+            val safeTop = maxOf(tb.top, minBarY)
+            val safeBottom = maxOf(main.top, safeTop + 12)
+            (safeTop + safeBottom) / 2
+        } ?: layout.minimizeTap.second
+        val tapX = when (button) {
+            NokaBarButton.MINIMIZE -> layout.minimizeTap.first
+            NokaBarButton.MAXIMIZE_RESTORE -> layout.maximizeTap.first
+            NokaBarButton.CLOSE -> layout.closeTap.first
+        }
+        tapScreen(tapX, tapY)
+        return true
+    }
+
     override fun showFullscreen(pkg: String, allPkgs: Collection<String>, placeId: String, jobId: String) {
         for (other in allPkgs) {
             if (other == pkg) continue
@@ -1275,7 +1549,43 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         }
         val (w, h) = displaySize()
         val (barTop, _) = systemBarInsets()
-        syncAppClonerWindowPrefs(pkg, 0, barTop, w, h, stopFirst = false)
+
+        if (isNativeFloatingApp(pkg)) {
+            disableSystemFreeformForNoka()
+            val titleBarH = nokaTitleBarHeightPx()
+            val fsRect = AndroidInspector.nativeContentBoundsForCell(RectBounds(0, barTop, w, h), titleBarH)
+            // Keep app_cloner_original_window_* pointing at the grid cell so tapping [□] later restores the grid cell.
+            syncAppClonerWindowPrefs(pkg, fsRect.left, fsRect.top, fsRect.right, fsRect.bottom, stopFirst = false, syncOriginal = false)
+
+            val isRunning = running(pkg)
+            val existing = inspectPlacement(pkg)
+            if (isRunning && existing != null) {
+                if (existing.freeform) {
+                    switchTaskWindowingMode(existing.taskId, 1)
+                    Thread.sleep(220)
+                }
+                focusPackage(pkg)
+                Thread.sleep(160)
+                val cur = currentNokaWindowSet(pkg)?.mainFrame
+                if (cur != null) {
+                    val alreadyFull = (cur.right - cur.left >= w - 48) && (cur.bottom - cur.top >= h - barTop - titleBarH - 60)
+                    if (!alreadyFull) {
+                        tryTapNokaBarButton(pkg, NokaBarButton.MAXIMIZE_RESTORE, focusFirst = false)
+                        Thread.sleep(240)
+                    }
+                }
+                return
+            }
+
+            if (isRunning) {
+                close(pkg)
+                Thread.sleep(250)
+            }
+            open(pkg, freeform = false, placeId = placeId, jobId = jobId)
+            return
+        }
+
+        syncAppClonerWindowPrefs(pkg, 0, barTop, w, h, stopFirst = false, syncOriginal = false)
 
         val isRunning = running(pkg)
         val existing = inspectPlacement(pkg)
@@ -1314,6 +1624,29 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         }
     }
 
+    override fun minimizeProfile(pkg: String) {
+        if (!running(pkg)) return
+        try {
+            val existing = inspectPlacement(pkg)
+            if (existing != null && existing.freeform) {
+                switchTaskWindowingMode(existing.taskId, 1)
+                Thread.sleep(200)
+            }
+        } catch (_: Exception) {
+        }
+        if (isNativeFloatingApp(pkg) && tryTapNokaBarButton(pkg, NokaBarButton.MINIMIZE, focusFirst = true)) {
+            Thread.sleep(220)
+            return
+        }
+        RootShell.run(
+            listOf(
+                "/system/bin/am", "start", "-W", "--user", "0",
+                "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
+            ),
+            check = false, timeoutSec = 6,
+        )
+    }
+
     override fun minimizeAll(allPkgs: Collection<String>) {
         for (pkg in allPkgs) {
             try {
@@ -1323,6 +1656,19 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
                 }
             } catch (_: Exception) {
             }
+        }
+        if (nativeFloatingSupported(allPkgs)) {
+            val initialInput = inputDump()
+            val visiblePkgs = allPkgs.filter { pkg ->
+                running(pkg) && AndroidInspector.parseInputNokaWindows(initialInput, pkg)?.mainFrame != null
+            }
+            for (pkg in visiblePkgs) {
+                tryTapNokaBarButton(pkg, NokaBarButton.MINIMIZE, focusFirst = true)
+                Thread.sleep(160)
+            }
+            val afterInput = inputDump()
+            val stillVisible = allPkgs.any { AndroidInspector.parseInputNokaWindows(afterInput, it)?.mainFrame != null }
+            if (!stillVisible) return
         }
         RootShell.run(
             listOf(
@@ -1351,9 +1697,13 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
     }
 
     override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {
+        val useFreeform = freeform && !isNativeFloatingApp(pkg)
+        if (isNativeFloatingApp(pkg)) {
+            disableSystemFreeformForNoka()
+        }
         val args = mutableListOf("/system/bin/am", "start")
-        if (!freeform) args.add("-W")
-        args.addAll(listOf("--user", "0", "--windowingMode", if (freeform) "5" else "1"))
+        if (!useFreeform) args.add("-W")
+        args.addAll(listOf("--user", "0", "--windowingMode", if (useFreeform) "5" else "1"))
         val uri = ConfigLimits.buildRobloxUri(placeId, jobId)
         if (uri.isNotEmpty()) {
             args.addAll(listOf("-a", "android.intent.action.VIEW", "-d", uri, "-p", pkg))
@@ -1365,7 +1715,16 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
     }
 
     override fun close(pkg: String) {
-        RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 10)
+        if (isNativeFloatingApp(pkg) && running(pkg)) {
+            val inText = inputDump()
+            if (AndroidInspector.parseInputNokaWindows(inText, pkg)?.mainFrame != null) {
+                tryTapNokaBarButton(pkg, NokaBarButton.CLOSE, focusFirst = true)
+                Thread.sleep(250)
+            }
+        }
+        if (running(pkg)) {
+            RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 10)
+        }
     }
 
     override fun focusPackage(pkg: String) {
@@ -1388,6 +1747,7 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         right: Int,
         bottom: Int,
         stopFirst: Boolean,
+        syncOriginal: Boolean = false,
     ): Boolean {
         val dataDir = "/data/data/$pkg"
         val prefsDir = "$dataDir/shared_prefs"
@@ -1401,7 +1761,7 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
 
         val existing = RootShell.run(listOf("/system/bin/cat", prefPath), check = false, timeoutSec = 3).output
         val cur = AndroidInspector.parseAppClonerWindowBounds(existing)
-        if (cur != null && cur.left == left && cur.top == top && cur.right == right && cur.bottom == bottom) {
+        if (!syncOriginal && cur != null && cur.left == left && cur.top == top && cur.right == right && cur.bottom == bottom) {
             return false
         }
 
@@ -1409,7 +1769,8 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             close(pkg)
             Thread.sleep(220)
         }
-        val updated = AndroidInspector.upsertAppClonerWindowXml(existing, left, top, right, bottom)
+        val updated = AndroidInspector.upsertAppClonerWindowXml(existing, left, top, right, bottom, syncOriginal = syncOriginal)
+        if (updated == existing) return false
         val tmpPath = "$prefsDir/.rejoin_win_tmp.xml"
         val qData = RootShell.quote(dataDir)
         val qPrefsDir = RootShell.quote(prefsDir)
@@ -1435,10 +1796,162 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
     override fun resetAppClonerWindows(pkgs: Collection<String>) {
         for (pkg in pkgs) {
             try {
-                syncAppClonerWindowPrefs(pkg, 256, 173, 1024, 583, stopFirst = false)
+                syncAppClonerWindowPrefs(pkg, 256, 173, 1024, 583, stopFirst = false, syncOriginal = true)
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun resizeNativeFloating(
+        pkg: String,
+        safeBounds: RectBounds,
+        launch: Boolean,
+        placeId: String,
+        jobId: String,
+    ): Int {
+        disableSystemFreeformForNoka()
+        val titleBarH = nokaTitleBarHeightPx()
+        val (barTop, _) = systemBarInsets()
+        val (dispW, dispH) = displaySize()
+        val minBarY = maxOf(barTop.coerceAtLeast(18) + 2, 20)
+        val targetContent = AndroidInspector.nativeContentBoundsForCell(safeBounds, titleBarH)
+
+        syncAppClonerWindowPrefs(
+            pkg,
+            targetContent.left,
+            targetContent.top,
+            targetContent.right,
+            targetContent.bottom,
+            stopFirst = false,
+            syncOriginal = true,
+        )
+
+        var existing = inspectPlacement(pkg)
+        val isRunning = running(pkg)
+        if (existing != null && existing.freeform) {
+            switchTaskWindowingMode(existing.taskId, 1)
+            Thread.sleep(240)
+            existing = inspectPlacement(pkg) ?: existing
+        }
+
+        if (!isRunning) {
+            if (!launch) return existing?.taskId ?: 0
+            open(pkg, freeform = false, placeId = placeId, jobId = jobId)
+            val started = waitForTaskId(pkg)
+            if (started.freeform) switchTaskWindowingMode(started.taskId, 1)
+            if (resizeDiag == null) {
+                resizeDiag = "Ô1 NokaNổi=[${targetContent.left},${targetContent.top}..${targetContent.right},${targetContent.bottom}]"
+            }
+            return started.taskId
+        }
+
+        focusPackage(pkg)
+        Thread.sleep(180)
+        var ws = currentNokaWindowSet(pkg)
+        var cur = ws?.mainFrame
+        if (cur == null) {
+            Thread.sleep(260)
+            ws = currentNokaWindowSet(pkg)
+            cur = ws?.mainFrame
+        }
+        if (cur == null) {
+            if (launch) {
+                open(pkg, freeform = false, placeId = placeId, jobId = jobId)
+            } else if (resizeDiag == null) {
+                resizeDiag = "Ô1 Đã lưu cấu hình Noka; chờ cửa sổ sẵn sàng"
+            }
+            return existing?.taskId ?: 1
+        }
+
+        fun dragTitleBar(dx: Int, dy: Int) {
+            var remDx = dx
+            var remDy = dy
+            repeat(2) {
+                if (abs(remDx) <= 10 && abs(remDy) <= 10) return
+                val f = ws?.mainFrame ?: return
+                val bl = AndroidInspector.computeNokaBarLayout(f, titleBarH, minBarY)
+                val sx = bl.titleDragPoint.first.coerceIn(12, dispW - 12)
+                val sy = ws?.titleBar?.let { tb ->
+                    val safeTop = maxOf(tb.top, minBarY)
+                    val safeBot = maxOf(f.top, safeTop + 12)
+                    (safeTop + safeBot) / 2
+                } ?: bl.titleDragPoint.second
+                val clampedSy = sy.coerceIn(minBarY, dispH - 24)
+                val ex = (sx + remDx).coerceIn(8, dispW - 8)
+                val ey = (clampedSy + remDy).coerceIn(minBarY, dispH - 20)
+                if (abs(ex - sx) <= 4 && abs(ey - clampedSy) <= 4) return
+                swipeScreen(sx, clampedSy, ex, ey, durationMs = 280)
+                Thread.sleep(200)
+                ws = currentNokaWindowSet(pkg)
+                val nf = ws?.mainFrame ?: return
+                remDx -= (nf.left - f.left)
+                remDy -= (nf.top - f.top)
+            }
+        }
+
+        if (!AndroidInspector.boundsMatch(cur, targetContent, tolerance = 22)) {
+            val isMaximized = (cur.right - cur.left >= dispW - 48) && (cur.bottom - cur.top >= dispH - barTop - titleBarH - 60)
+            if (isMaximized) {
+                tryTapNokaBarButton(pkg, NokaBarButton.MAXIMIZE_RESTORE, focusFirst = false)
+                Thread.sleep(300)
+                ws = currentNokaWindowSet(pkg)
+                cur = ws?.mainFrame ?: cur
+            }
+        }
+
+        if (!AndroidInspector.boundsMatch(cur, targetContent, tolerance = 22)) {
+            val targetW = targetContent.right - targetContent.left
+            val targetH = targetContent.bottom - targetContent.top
+            if (cur.right > dispW - 10 && targetW < (cur.right - cur.left) - 24 && cur.left > 40) {
+                dragTitleBar(-minOf(cur.left, 220), 0)
+                cur = ws?.mainFrame ?: cur
+            }
+            if (cur.bottom > dispH - 10 && targetH < (cur.bottom - cur.top) - 24 && cur.top > minBarY + titleBarH + 24) {
+                dragTitleBar(0, -minOf(cur.top - minBarY - titleBarH, 160))
+                cur = ws?.mainFrame ?: cur
+            }
+
+            val curW = cur.right - cur.left
+            if (abs(curW - targetW) > 18) {
+                if (cur.right <= dispW - 8) {
+                    val hx = ws?.rightBorder?.let { (it.left + it.right) / 2 } ?: (cur.right + 10)
+                    val my = ((cur.top + cur.bottom) / 2).coerceIn(cur.top + 8, cur.bottom - 8)
+                    val toX = (hx + (targetW - curW)).coerceIn(cur.left + 120, dispW - 4)
+                    swipeScreen(hx.coerceIn(4, dispW - 4), my, toX, my, durationMs = 260)
+                    Thread.sleep(190)
+                    ws = currentNokaWindowSet(pkg)
+                    cur = ws?.mainFrame ?: cur
+                } else if (cur.left >= 14) {
+                    val hx = ws?.leftBorder?.let { (it.left + it.right) / 2 } ?: (cur.left - 10)
+                    val my = ((cur.top + cur.bottom) / 2).coerceIn(cur.top + 8, cur.bottom - 8)
+                    val toX = (hx + (curW - targetW)).coerceIn(4, cur.right - 120)
+                    swipeScreen(hx.coerceIn(4, dispW - 4), my, toX, my, durationMs = 260)
+                    Thread.sleep(190)
+                    ws = currentNokaWindowSet(pkg)
+                    cur = ws?.mainFrame ?: cur
+                }
+            }
+
+            val curH = cur.bottom - cur.top
+            if (abs(curH - targetH) > 18 && cur.bottom <= dispH - 8) {
+                val hy = ws?.bottomBorder?.let { (it.top + it.bottom) / 2 } ?: (cur.bottom + 10)
+                val mx = ((cur.left + cur.right) / 2).coerceIn(cur.left + 20, cur.right - 20)
+                val toY = (hy + (targetH - curH)).coerceIn(cur.top + 80, dispH - 4)
+                swipeScreen(mx, hy.coerceIn(4, dispH - 4), mx, toY, durationMs = 260)
+                Thread.sleep(190)
+                ws = currentNokaWindowSet(pkg)
+                cur = ws?.mainFrame ?: cur
+            }
+
+            dragTitleBar(targetContent.left - cur.left, targetContent.top - cur.top)
+            ws = currentNokaWindowSet(pkg)
+            cur = ws?.mainFrame ?: cur
+        }
+
+        if (resizeDiag == null) {
+            resizeDiag = "Ô1 NokaNổi=[${cur.left},${cur.top}..${cur.right},${cur.bottom}]"
+        }
+        return existing?.taskId ?: 1
     }
 
     override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
@@ -1448,6 +1961,10 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             right = maxOf(bounds.right, bounds.left.coerceAtLeast(0) + 160),
             bottom = maxOf(bounds.bottom, bounds.top.coerceAtLeast(0) + 120),
         )
+
+        if (isNativeFloatingApp(pkg)) {
+            return resizeNativeFloating(pkg, safeBounds, launch, placeId, jobId)
+        }
 
         ensureRuntimeFreeformFlags()
         if (Build.VERSION.SDK_INT >= 30) {
@@ -1582,16 +2099,25 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             for (name in names) {
                 RootShell.run(listOf("/system/bin/settings", "put", "global", name, "1"))
             }
+            systemFreeformCleared = false
             return backup
         }
-        val restore = previousBackup ?: return emptyMap()
-        for ((name, value) in restore) {
-            if (value == "null" || value.isEmpty()) {
-                RootShell.run(listOf("/system/bin/settings", "delete", "global", name), check = false)
-            } else {
-                RootShell.run(listOf("/system/bin/settings", "put", "global", name, value), check = false)
+        val restore = previousBackup
+        if (restore != null) {
+            for ((name, value) in restore) {
+                if (value == "null" || value.isEmpty()) {
+                    RootShell.run(listOf("/system/bin/settings", "delete", "global", name), check = false)
+                } else {
+                    RootShell.run(listOf("/system/bin/settings", "put", "global", name, value), check = false)
+                }
+            }
+        } else {
+            for (name in names) {
+                RootShell.run(listOf("/system/bin/settings", "put", "global", name, "0"), check = false)
             }
         }
+        flagsEnsured = false
+        systemFreeformCleared = true
         return emptyMap()
     }
 

@@ -826,4 +826,89 @@ class WatchdogEngineTest {
         assertEquals(listOf(319 to 268), tapped)
         assertTrue(opened.any { it.first == "premium.nokaB" })
     }
+
+    @Test
+    fun `native noka floating taskbar layout, input parser, and non-freeform grid + minimize work cleanly`() {
+        val sampleInput = """
+            Display: 0
+            Windows:
+            0: name='Window{dcf5555 u0 StatusBar}', displayId=0, visible=true, canReceiveKeys=false, frame=[0,0][1280,18], touchableRegion=[0,0][1280,18]
+            2: name='Window{3c4e7cb u0 premium.nokaB/com.roblox.client.startup.LauncherAliasMain}', displayId=0, visible=true, canReceiveKeys=false, frame=[429,379][850,403], touchableRegion=[429,379][850,403]
+            3: name='Window{6a73b45 u0 premium.nokaB/com.roblox.client.startup.LauncherAliasMain}', displayId=0, visible=true, canReceiveKeys=false, frame=[850,58][874,379], touchableRegion=[850,58][874,379]
+            4: name='Window{e342f89 u0 premium.nokaB/com.roblox.client.startup.LauncherAliasMain}', displayId=0, visible=true, canReceiveKeys=false, frame=[429,-2][850,58], touchableRegion=[429,0][850,58]
+            5: name='Window{9e7a78d u0 premium.nokaB/com.roblox.client.startup.LauncherAliasMain}', displayId=0, visible=true, canReceiveKeys=false, frame=[405,58][429,379], touchableRegion=[405,58][429,379]
+            6: name='Window{18fb0b7 u0 premium.nokaB/com.roblox.client.startup.LauncherAliasMain}', displayId=0, visible=true, canReceiveKeys=false, frame=[420,13][841,334], touchableRegion=[420,13][841,334]
+            7: name='Window{20ce751 u0 premium.nokaB/com.roblox.client.ActivityNativeMain}', displayId=0, visible=true, canReceiveKeys=true, frame=[429,58][850,379], touchableRegion=[429,58][850,379]
+        """.trimIndent()
+        val winSet = AndroidInspector.parseInputNokaWindows(sampleInput, "premium.nokaB")
+        assertEquals(RectBounds(429, 58, 850, 379), winSet?.mainFrame)
+        assertEquals(RectBounds(429, 0, 850, 58), winSet?.titleBar)
+        assertEquals(RectBounds(405, 58, 429, 379), winSet?.leftBorder)
+        assertEquals(RectBounds(850, 58, 874, 379), winSet?.rightBorder)
+        assertEquals(RectBounds(429, 379, 850, 403), winSet?.bottomBorder)
+
+        val contentCell = AndroidInspector.nativeContentBoundsForCell(RectBounds(4, 24, 638, 344), titleBarHeight = 36)
+        assertEquals(RectBounds(4, 60, 638, 344), contentCell)
+        val layout = AndroidInspector.computeNokaBarLayout(contentCell, titleBarHeight = 36, minBarY = 20)
+        assertEquals(620 to 42, layout.closeTap)
+        assertEquals(584 to 42, layout.maximizeTap)
+        assertEquals(548 to 42, layout.minimizeTap)
+        assertTrue(layout.titleDragPoint.first in 16..512)
+
+        val xmlWithOrig = AndroidInspector.upsertAppClonerWindowXml("<map />", 4, 60, 638, 344, syncOriginal = true)
+        assertEquals(RectBounds(4, 60, 638, 344), AndroidInspector.parseAppClonerWindowBounds(xmlWithOrig))
+        assertTrue(xmlWithOrig.contains("app_cloner_original_window_top\" value=\"60\""))
+
+        val dir = tempFolder.newFolder("native-noka-mode")
+        val crypto = CryptoStore(dir)
+        val minimizedPkgs = mutableListOf<String>()
+        val freeformFlagChanges = mutableListOf<Boolean>()
+        val openModes = mutableListOf<Pair<String, Boolean>>()
+        val dev = object : AndroidDevice {
+            override fun packages() = listOf("premium.nokaA", "premium.nokaB")
+            override fun running(pkg: String) = pkg == "premium.nokaA"
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun nativeFloatingSupported(pkgs: Collection<String>) = pkgs.isNotEmpty()
+            override fun freeformSupported() = false // System Android Freeform is OFF!
+            override fun minimizeProfile(pkg: String) { minimizedPkgs.add(pkg) }
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {
+                openModes.add(pkg to freeform)
+            }
+            override fun close(pkg: String) {}
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
+                if (launch) openModes.add(pkg to false)
+                return 1
+            }
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?): Map<String, String> {
+                freeformFlagChanges.add(enabled)
+                return emptyMap()
+            }
+            override fun deviceInfo() = "Redfinger Test" to "10"
+        }
+        val engine = WatchdogEngine(storageDir = dir, android = dev, crypto = crypto)
+        engine.scan()
+
+        // Grid must succeed without freeformSupported() when native Noka floating mode is supported.
+        val gridMsg = engine.execute(JSONObject().put("action", "grid").put("rows", 1).put("cols", 2).put("gap", 4).put("top", 20).put("bottom", 48))
+        assertTrue(gridMsg.contains("1×2"))
+        assertTrue(openModes.all { !it.second })
+
+        // Per-clone minimize routes to Noka's built-in [-] handler.
+        val minMsg = engine.execute(JSONObject().put("action", "minimize").put("package", "premium.nokaA"))
+        assertTrue(minMsg.contains("thu nhỏ"))
+        assertEquals(listOf("premium.nokaA"), minimizedPkgs)
+
+        // Calling enable_freeform while on Noka native mode strips Android Freeform flags to avoid 2 stacked bars.
+        val efMsg = engine.execute(JSONObject().put("action", "enable_freeform"))
+        assertTrue(efMsg.contains("tắt khung tự do Android"))
+        assertEquals(listOf(false), freeformFlagChanges)
+    }
 }

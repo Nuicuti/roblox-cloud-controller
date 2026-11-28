@@ -56,6 +56,7 @@ export const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("remove_profile"), package: packageSchema }).strict(),
   z.object({ action: z.literal("restore_profiles") }).strict(),
   z.object({ action: z.literal("fullscreen"), package: packageSchema }).strict(),
+  z.object({ action: z.literal("minimize"), package: packageSchema }).strict(),
   z.object({ action: z.literal("minimize_all") }).strict(),
   z.object({ action: z.literal("retile") }).strict(),
   z.object({ action: z.literal("trim_ram") }).strict(),

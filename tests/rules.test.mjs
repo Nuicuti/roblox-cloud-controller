@@ -71,6 +71,7 @@ test('rejoin config and global roblox packages pass rules while invalid bounds f
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/fill1'), { ...baseCmd, id: 'fill1', action: 'fill_login', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/fill2'), { ...baseCmd, id: 'fill2', action: 'fill_login_all' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/full1'), { ...baseCmd, id: 'full1', action: 'fullscreen', package: 'premium.nokaA' }));
+  await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/minp1'), { ...baseCmd, id: 'minp1', action: 'minimize', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/min1'), { ...baseCmd, id: 'min1', action: 'minimize_all' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/ret1'), { ...baseCmd, id: 'ret1', action: 'retile' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/cls1'), { ...baseCmd, id: 'cls1', action: 'close_all' }));

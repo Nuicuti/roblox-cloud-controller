@@ -69,14 +69,15 @@ const actionNames: Record<string, string> = {
   rejoin: "Rejoin vào game",
   remove_profile: "Xóa tab khỏi danh sách",
   restore_profiles: "Khôi phục tab đã xóa",
-  fullscreen: "Phóng to toàn màn hình",
-  minimize_all: "Tab ra màn hình chính",
-  retile: "Về lưới (giữ game)",
+  fullscreen: "Phóng to tab (Nút [□] Noka)",
+  minimize: "Thu nhỏ tab (Nút [—] Noka)",
+  minimize_all: "Thu nhỏ tất cả tab Noka",
+  retile: "Về lưới Noka (giữ game)",
   trim_ram: "Dọn RAM & cache ngay",
   optimize_ram: "Áp dụng FPS & Low GFX",
-  grid: "Xếp lưới",
-  enable_freeform: "Bật cửa sổ tự do",
-  restore_windowing: "Khôi phục cửa sổ",
+  grid: "Xếp lưới Noka",
+  enable_freeform: "Tắt khung trắng Android / Bật cửa sổ nổi",
+  restore_windowing: "Tắt thanh trắng Android & khôi phục Noka",
   status: "Cập nhật trạng thái",
   set_accounts: "Gửi tài khoản E2EE",
   login: "Nạp cookie & mở lại tab",
@@ -1131,9 +1132,17 @@ export default function Dashboard() {
                                   className="row-action"
                                   disabled={blocked}
                                   onClick={() => issue({ action: "fullscreen", package: profile.package })}
-                                  title="Phóng to riêng tab này toàn màn hình để kiểm tra (không tắt game đang chạy)"
+                                  title="Bấm nút [□] trên thanh Noka để phóng to toàn màn hình (không tắt game)"
                                 >
                                   <Maximize2 size={13} /> Toàn MH
+                                </button>
+                                <button
+                                  className="row-action"
+                                  disabled={blocked || !profile.running}
+                                  onClick={() => issue({ action: "minimize", package: profile.package })}
+                                  title="Bấm nút [—] trên thanh Noka để thu nhỏ riêng tab này (giữ game chạy)"
+                                >
+                                  <Minimize2 size={13} /> Thu nhỏ
                                 </button>
                                 <button
                                   className="row-action"
@@ -1148,6 +1157,11 @@ export default function Dashboard() {
                                   disabled={blocked}
                                   onClick={() =>
                                     issue({ action: profile.running ? "close" : "open", package: profile.package })
+                                  }
+                                  title={
+                                    profile.running
+                                      ? "Bấm nút [×] trên thanh tác vụ Noka và giải phóng RAM tab này"
+                                      : "Mở riêng tab này"
                                   }
                                 >
                                   {profile.running ? <Square size={13} /> : <ArrowRight size={15} />}
@@ -1537,7 +1551,8 @@ export default function Dashboard() {
                       <h3>Sắp xếp cửa sổ</h3>
                     </div>
                     <p className="muted">
-                      Xếp các tab đang chạy về lưới khít màn hình mà <b>không tắt game</b>; chỉ mở thêm các tab chưa chạy.
+                      Dùng sẵn thanh tác vụ nổi của Noka (thu phóng, [—], [□], [×]) để <b>không tạo thanh trắng Android đè lên</b>;
+                      giữ nguyên game đang chạy.
                     </p>
                     <div className="grid-preview" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}>
                       {Array.from({ length: rows * cols }, (_, i) => (
@@ -1633,9 +1648,9 @@ export default function Dashboard() {
                         className="secondary compact"
                         disabled={blocked || !profiles.length}
                         onClick={() => issue({ action: "minimize_all" })}
-                        title="Ẩn toàn bộ tab Noka xuống màn hình chính (giữ nguyên game)"
+                        title="Bấm nút [—] trên thanh Noka cho toàn bộ tab đang chạy (giữ nguyên game)"
                       >
-                        <Minimize2 size={13} /> Tab ra ngoài
+                        <Minimize2 size={13} /> Thu nhỏ tất cả
                       </button>
                     </div>
                     <button
@@ -1644,7 +1659,7 @@ export default function Dashboard() {
                       style={{ marginTop: 8, color: "#f29494", borderColor: "#f2949444" }}
                       disabled={blocked || !profiles.length}
                       onClick={() => issue({ action: "close_all" })}
-                      title="Đóng toàn bộ tab Noka/Roblox đang chạy và tạm dừng tự mở lại"
+                      title="Đóng toàn bộ tab qua nút [×] của Noka, giải phóng RAM và tạm dừng tự mở lại"
                     >
                       <Square size={13} /> Đóng tất cả tab Roblox
                     </button>
@@ -1652,16 +1667,17 @@ export default function Dashboard() {
                       className="text-button full freeform-button"
                       disabled={blocked}
                       onClick={() => issue({ action: "enable_freeform" })}
+                      title="Tắt khung cửa sổ tự do của Android để chỉ hiển thị thanh tác vụ sẵn của Noka (không bị đè 2 thanh)"
                     >
-                      Bật cửa sổ tự do
+                      Tắt khung trắng Android (Chỉ giữ thanh Noka)
                     </button>
                     <button
                       className="text-button full"
                       disabled={blocked}
                       onClick={() => issue({ action: "restore_windowing" })}
-                      title="Đóng các clone đang kẹt, xóa lưới và khôi phục mở cửa sổ bình thường"
+                      title="Tắt khung trắng Android, đóng các clone đang kẹt và đặt lại vị trí cửa sổ Noka mặc định"
                     >
-                      Khôi phục cửa sổ (Sửa kẹt)
+                      Khôi phục cửa sổ mặc định (Sửa kẹt)
                     </button>
                   </section>
 

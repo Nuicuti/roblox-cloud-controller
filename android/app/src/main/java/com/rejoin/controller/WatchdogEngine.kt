@@ -362,18 +362,20 @@ class WatchdogEngine(
     }
 
     fun layout(settings: GridSettings, launch: Boolean = true): Pair<Int, Int> {
-        if (!android.freeformSupported()) {
+        val selected = profiles.values.filter { it.enabled }.sortedBy { it.slot }
+        if (selected.isEmpty()) throw AgentException("Chưa có bản nào bật quản lý.")
+        val targetPkgs = selected.map { it.packageName }
+        val useNativeNoka = android.nativeFloatingSupported(targetPkgs)
+        if (!useNativeNoka && !android.freeformSupported()) {
             throw AgentException("Máy chưa hỗ trợ/bật freeform. Dùng Bật cửa sổ tự do, rồi kiểm tra lại.")
         }
         if (launch) android.beginGridPass()
         val (w, h) = android.displaySize()
         val cells = AndroidInspector.gridBounds(w, h, settings.rows, settings.cols, settings.gap, settings.top, settings.bottom)
-        val selected = profiles.values.filter { it.enabled }.sortedBy { it.slot }
-        if (selected.isEmpty()) throw AgentException("Chưa có bản nào bật quản lý.")
         if (selected.any { it.slot > cells.size }) throw AgentException("Có bản nằm ngoài số ô lưới; chỉnh vị trí hoặc tăng hàng/cột.")
 
         val runningMap = try {
-            android.runningStates(selected.map { it.packageName })
+            android.runningStates(targetPkgs)
         } catch (_: Exception) {
             selected.associate { it.packageName to android.running(it.packageName) }
         }
@@ -427,7 +429,8 @@ class WatchdogEngine(
         }
         val currentGrid = grid
         if (currentGrid != null) {
-            if (!android.freeformSupported()) throw AgentException("Không khôi phục được freeform.")
+            val nativeNoka = android.nativeFloatingSupported(listOf(pkg))
+            if (!nativeNoka && !android.freeformSupported()) throw AgentException("Không khôi phục được freeform.")
             val (w, h) = android.displaySize()
             val cells = AndroidInspector.gridBounds(w, h, currentGrid.rows, currentGrid.cols, currentGrid.gap, currentGrid.top, currentGrid.bottom)
             val profile = requireProfile(pkg)
@@ -659,19 +662,31 @@ class WatchdogEngine(
                 val (placeId, jobId) = effectiveTarget(p, cfg)
                 val wasRunning = android.running(pkg)
                 android.showFullscreen(pkg, profiles.keys, placeId = placeId, jobId = jobId)
+                val usedNative = android.nativeFloatingSupported(listOf(pkg))
+                val viaSuffix = if (usedNative) " qua nút [□] của Noka" else ""
                 if (wasRunning) {
-                    "Đã phóng ${p.label} ra toàn màn hình (giữ nguyên game đang chạy)."
+                    "Đã phóng ${p.label} ra toàn màn hình$viaSuffix (giữ nguyên game đang chạy)."
                 } else {
                     health[pkg] = HealthTracker(lastCheckMs = nowMs, lastLaunchMs = nowMs)
                     p.healthState = "booting"
                     p.healthMessage = "Đang khởi chạy toàn màn hình."
                     saveState()
-                    "Đã mở ${p.label} ở chế độ toàn màn hình."
+                    "Đã mở ${p.label} ở chế độ toàn màn hình$viaSuffix."
+                }
+            }
+            "minimize" -> {
+                val pkg = command.getString("package")
+                val p = requireProfile(pkg)
+                if (!android.running(pkg)) {
+                    "${p.label} hiện không chạy."
+                } else {
+                    android.minimizeProfile(pkg)
+                    "Đã thu nhỏ ${p.label} bằng thanh tác vụ Noka (giữ nguyên game đang chạy)."
                 }
             }
             "minimize_all" -> {
                 android.minimizeAll(profiles.keys)
-                "Đã thu gọn các tab đang chạy xuống màn hình chính (giữ nguyên game)."
+                "Đã thu nhỏ các tab đang chạy xuống màn hình chính (giữ nguyên game)."
             }
             "close_all" -> {
                 launchQueue.clear()
@@ -856,15 +871,20 @@ class WatchdogEngine(
                 "Đã xếp lưới ${gs.rows}×${gs.cols} (${w}×${h}): giữ nguyên $keptOnline tab đang chạy (không tắt game), mở mới $opened tab.$note"
             }
             "enable_freeform" -> {
-                windowBackup = android.setFreeformFlags(true, windowBackup)
-                saveState()
-                "Đã bật cờ cửa sổ tự do. Một số máy cần khởi động lại Redfinger để áp dụng."
+                if (android.nativeFloatingSupported(profiles.keys)) {
+                    android.setFreeformFlags(false, windowBackup)
+                    windowBackup = null
+                    saveState()
+                    "Các bản Noka đang dùng sẵn cửa sổ nổi tích hợp; đã tắt khung tự do Android để tránh chồng 2 thanh tác vụ."
+                } else {
+                    windowBackup = android.setFreeformFlags(true, windowBackup)
+                    saveState()
+                    "Đã bật cờ cửa sổ tự do. Một số máy cần khởi động lại Redfinger để áp dụng."
+                }
             }
             "restore_windowing" -> {
                 launchEpoch.incrementAndGet()
-                if (windowBackup != null) {
-                    android.setFreeformFlags(false, windowBackup)
-                }
+                android.setFreeformFlags(false, windowBackup)
                 for (p in profiles.values) {
                     android.close(p.packageName)
                     p.error = null
@@ -876,7 +896,7 @@ class WatchdogEngine(
                 windowBackup = null
                 grid = null
                 saveState()
-                "Đã đóng các clone đang mở, tắt lưới và khôi phục cửa sổ mặc định."
+                "Đã tắt khung Android đè lên Noka, đóng các clone đang mở và khôi phục cửa sổ mặc định."
             }
             "login" -> {
                 val pkg = command.getString("package")
