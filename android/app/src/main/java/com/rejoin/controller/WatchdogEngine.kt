@@ -974,18 +974,17 @@ class WatchdogEngine(
             "close_all" -> {
                 launchQueue.clear()
                 launchEpoch.incrementAndGet()
-                var closedCount = 0
-                for (p in profiles.values.sortedBy { it.slot }) {
+                val ordered = profiles.values.sortedBy { it.slot }
+                for (p in ordered) {
                     p.autoReopen = false
                     p.healthState = "stopped"
                     p.healthMessage = "Đã đóng tất cả tab từ dashboard."
                     p.error = null
                     health.remove(p.packageName)
-                    android.close(p.packageName)
-                    closedCount++
                 }
                 saveState()
-                "Đã đóng $closedCount tab Roblox và tạm dừng tự mở lại."
+                val stoppedNow = android.closeAll(ordered.map { it.packageName })
+                "Đã đóng đồng loạt $stoppedNow/${ordered.size} tab Roblox và tạm dừng tự mở lại."
             }
             "retile" -> {
                 val gs = grid ?: run {

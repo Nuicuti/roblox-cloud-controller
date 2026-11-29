@@ -888,6 +888,14 @@ object AndroidInspector {
         return cmds.joinToString("; ")
     }
 
+    fun buildCloseAllScript(pkgs: Collection<String>): String {
+        val allowed = pkgs.filter { ConfigLimits.isAllowedPackage(it) }
+        if (allowed.isEmpty()) return ""
+        return allowed.joinToString(" ") { pkg ->
+            "/system/bin/am force-stop --user 0 ${RootShell.quote(pkg)} >/dev/null 2>&1 &"
+        } + " wait"
+    }
+
     fun parseTopProcessesMb(psText: String?, limit: Int = 5): List<Pair<String, Int>> {
         if (limit <= 0) return emptyList()
         return aggregatePsRssKb(psText) { raw ->
@@ -979,6 +987,16 @@ interface AndroidDevice {
     fun freeformSupported(): Boolean
     fun open(pkg: String, freeform: Boolean = false, placeId: String = "", jobId: String = "")
     fun close(pkg: String)
+    fun closeAll(pkgs: Collection<String>): Int {
+        var closedCount = 0
+        for (p in pkgs) {
+            if (running(p)) {
+                close(p)
+                closedCount++
+            }
+        }
+        return closedCount
+    }
     fun resize(pkg: String, bounds: RectBounds, launch: Boolean = true, placeId: String = "", jobId: String = ""): Int
     fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?): Map<String, String>
     fun deviceInfo(): Pair<String, String>
@@ -1856,6 +1874,23 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         if (running(pkg)) {
             RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 10)
         }
+    }
+
+    override fun closeAll(pkgs: Collection<String>): Int {
+        val allowed = pkgs.filter { ConfigLimits.isAllowedPackage(it) }
+        if (allowed.isEmpty()) return 0
+        val runningMap = try {
+            runningStates(allowed)
+        } catch (_: Exception) {
+            allowed.associateWith { true }
+        }
+        val targets = allowed.filter { runningMap[it] == true }
+        if (targets.isEmpty()) return 0
+        val script = AndroidInspector.buildCloseAllScript(targets)
+        if (script.isNotEmpty()) {
+            RootShell.runRaw(script, check = false, timeoutSec = 12)
+        }
+        return targets.size
     }
 
     override fun focusPackage(pkg: String) {

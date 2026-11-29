@@ -1329,5 +1329,12 @@ class WatchdogEngineTest {
         assertEquals("", defaults["extra_tag"])
         assertFalse(defaults.containsKey("value"))
         assertFalse(defaults.containsKey("optional_col"))
+
+        // 6) buildCloseAllScript launches parallel force-stop across all 6 clones in a single shell invocation.
+        val closeAllCmd = AndroidInspector.buildCloseAllScript(
+            listOf("premium.nokaA", "premium.nokaB", "premium.nokaC", "premium.nokaD", "premium.nokaE", "premium.nokaF"),
+        )
+        assertTrue(closeAllCmd.contains("am force-stop --user 0 'premium.nokaA' >/dev/null 2>&1 &"))
+        assertTrue(closeAllCmd.contains("am force-stop --user 0 'premium.nokaF' >/dev/null 2>&1 & wait"))
     }
 }
