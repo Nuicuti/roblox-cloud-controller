@@ -1,9 +1,62 @@
 package com.rejoin.controller
 
 import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 
 class AgentException(message: String) : Exception(message)
+
+data class ResolvedShareTarget(val placeId: String, val jobId: String)
+
+object ShareLinkResolver {
+    fun resolve(code: String, cookies: List<String>): ResolvedShareTarget? {
+        val cleanCode = code.trim()
+        if (cleanCode.isEmpty()) return null
+        val payload = JSONObject().put("linkId", cleanCode).put("linkType", "Server").toString()
+        for (rawCookie in cookies) {
+            val cookie = rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
+            if (cookie.isEmpty()) continue
+            try {
+                var csrf = ""
+                for (attempt in 0 until 2) {
+                    val conn = (URL("https://apis.roblox.com/sharelinks/v1/resolve-link").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 6000
+                        readTimeout = 6000
+                        setRequestProperty("Cookie", ".ROBLOSECURITY=$cookie")
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36")
+                        if (csrf.isNotEmpty()) setRequestProperty("x-csrf-token", csrf)
+                    }
+                    try {
+                        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
+                        val status = conn.responseCode
+                        if (status == 403 && attempt == 0) {
+                            val nextCsrf = conn.getHeaderField("x-csrf-token").orEmpty().trim()
+                            if (nextCsrf.isNotEmpty()) {
+                                csrf = nextCsrf
+                                continue
+                            }
+                        }
+                        if (status == 200) {
+                            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                            ConfigLimits.parseResolvedShareLinkJson(body)?.let { return it }
+                        }
+                        break
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+}
 
 object ConfigLimits {
     val PACKAGE_REGEX = Regex("""^([A-Za-z][A-Za-z0-9_]*\.)*[A-Za-z0-9_]*(?:noka|roblox|arceus)[A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$""", RegexOption.IGNORE_CASE)
@@ -28,16 +81,52 @@ object ConfigLimits {
 
     fun isAllowedPackage(pkg: String): Boolean = PACKAGE_REGEX.matches(pkg)
 
+    fun parseResolvedShareLinkJson(jsonText: String?): ResolvedShareTarget? {
+        if (jsonText.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(jsonText)
+            val ps = obj.optJSONObject("privateServerInviteData")
+            if (ps != null) {
+                val rawLinkCode = ps.optString("linkCode", "").trim().replace(Regex("""[^A-Za-z0-9-]"""), "")
+                val linkCode = if (rawLinkCode.isNotEmpty() && !Regex("""^\d{10,64}$""").matches(rawLinkCode)) {
+                    "link-$rawLinkCode"
+                } else {
+                    rawLinkCode
+                }
+                val placeId = ps.optLong("placeId", 0L).takeIf { it > 0L }?.toString()
+                    ?: ps.optString("placeId", "").trim().filter { it.isDigit() }
+                if (placeId.isNotEmpty() && linkCode.isNotEmpty()) {
+                    return ResolvedShareTarget(placeId = placeId, jobId = linkCode)
+                }
+            }
+            val exp = obj.optJSONObject("experienceInviteData")
+            if (exp != null) {
+                val placeId = exp.optLong("placeId", 0L).takeIf { it > 0L }?.toString()
+                    ?: exp.optString("placeId", "").trim().filter { it.isDigit() }
+                val instanceId = exp.optString("instanceId", "").trim().replace(Regex("""[^A-Za-z0-9-]"""), "")
+                if (placeId.isNotEmpty()) {
+                    return ResolvedShareTarget(placeId = placeId, jobId = instanceId)
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun buildRobloxUri(placeId: String, jobId: String = ""): String {
         val p = placeId.trim()
         val j = jobId.trim()
         if (j.startsWith("share-") && Regex("""^share-[A-Za-z0-9]{6,58}$""").matches(j)) {
             val code = j.removePrefix("share-")
-            return "https://www.roblox.com/share?code=$code&type=Server"
+            return "roblox://navigation/share_links?code=$code&type=Server"
         }
         if (p.isEmpty() || !Regex("""^\d{1,20}$""").matches(p)) return ""
         if (j.isNotEmpty() && Regex("""^\d{10,64}$""").matches(j)) {
-            return "roblox://placeId=$p&linkCode=$j"
+            return "roblox://experiences/start?placeId=$p&linkCode=$j"
+        }
+        if (j.startsWith("link-") && Regex("""^link-[A-Za-z0-9]{4,59}$""").matches(j)) {
+            return "roblox://experiences/start?placeId=$p&linkCode=${j.removePrefix("link-")}"
         }
         if (j.isNotEmpty() && Regex("""^[A-Za-z0-9-]{1,64}$""").matches(j)) {
             return "roblox://placeId=$p&gameInstanceId=$j"
@@ -212,6 +301,7 @@ data class CloneProfile(
     var autoReopen: Boolean = true,
     var placeId: String = "",
     var jobId: String = "",
+    var lastTargetKey: String = "",
     var cookieStatus: String? = null,
     var sqliteStatus: String? = null,
     var loginStatus: String? = null,
@@ -231,6 +321,7 @@ data class CloneProfile(
         put("autoReopen", autoReopen)
         if (placeId.isNotEmpty()) put("placeId", placeId)
         if (jobId.isNotEmpty()) put("jobId", jobId)
+        if (lastTargetKey.isNotEmpty()) put("lastTargetKey", lastTargetKey)
         cookieStatus?.let { put("cookieStatus", it) }
         sqliteStatus?.let { put("sqliteStatus", it) }
         loginStatus?.let { put("loginStatus", it) }
@@ -252,6 +343,7 @@ data class CloneProfile(
             autoReopen = obj.optBoolean("autoReopen", true),
             placeId = obj.optString("placeId", ""),
             jobId = obj.optString("jobId", ""),
+            lastTargetKey = obj.optString("lastTargetKey", ""),
             cookieStatus = obj.optString("cookieStatus", "").ifEmpty { null },
             sqliteStatus = obj.optString("sqliteStatus", "").ifEmpty { null },
             loginStatus = obj.optString("loginStatus", "").ifEmpty { null },

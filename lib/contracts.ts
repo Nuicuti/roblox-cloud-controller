@@ -204,7 +204,7 @@ export function parseRobloxServerLink(raw: string): { placeId: string; jobId: st
     text = decodeURIComponent(trimmed);
   } catch {}
 
-  const shareMatch = text.match(/\/share\?[^#\s]*\bcode=([A-Za-z0-9]{6,58})/i);
+  const shareMatch = text.match(/\/share(?:_links)?\?[^#\s]*\bcode=([A-Za-z0-9]{6,58})/i);
   const placeMatch =
     text.match(/\/games\/(\d{1,20})/i) ??
     text.match(/[?&]placeId=(\d{1,20})/i) ??

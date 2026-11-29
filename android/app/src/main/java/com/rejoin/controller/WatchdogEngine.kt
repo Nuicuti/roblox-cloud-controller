@@ -36,6 +36,7 @@ data class DeferredLaunch(
     val epoch: Long,
     val fromQueue: Boolean,
     val leaveTap: Pair<Int, Int>? = null,
+    val rawKey: String = "",
 )
 
 data class TelemetryInputs(
@@ -61,6 +62,7 @@ class WatchdogEngine(
     private val selfUpdater: (() -> Pair<String, (() -> Unit)?>)? = null,
     private val loginFiller: ((AccountRecord) -> FillLoginResult)? = null,
     private val shouldYieldForCommand: () -> Boolean = { false },
+    private val shareResolver: (String, List<String>) -> ResolvedShareTarget? = ShareLinkResolver::resolve,
 ) {
     companion object {
         private val FAST_ACK_ACTIONS = setOf(
@@ -117,6 +119,10 @@ class WatchdogEngine(
     private var lastAnyLaunchPkg: String? = null
     private var lastUiReadMs: Long? = null
     private var postAckHook: (() -> Unit)? = null
+
+    private data class ResolvedTarget(val rawKey: String, val placeId: String, val jobId: String)
+    private data class CachedShareResolution(val resolved: ResolvedShareTarget, val fetchedAtMs: Long)
+    private val shareCache = linkedMapOf<String, CachedShareResolution>()
 
     init {
         loadState()
@@ -241,11 +247,72 @@ class WatchdogEngine(
 
     private fun effectiveConfig(): RejoinConfig = rejoinConfig.copy(enabled = watch)
 
-    private fun effectiveTarget(p: CloneProfile, cfg: RejoinConfig): Pair<String, String> {
+    private fun rawTarget(p: CloneProfile, cfg: RejoinConfig): ResolvedTarget {
         val hasCustomTarget = p.placeId.isNotEmpty() || p.jobId.isNotEmpty()
         val placeId = (if (hasCustomTarget) p.placeId else cfg.placeId).trim()
         val jobId = (if (hasCustomTarget) p.jobId else cfg.jobId).trim()
-        return placeId to jobId
+        return ResolvedTarget(rawKey = "$placeId|$jobId", placeId = placeId, jobId = jobId)
+    }
+
+    private fun orderedCookiesForShare(pkg: String): List<String> {
+        val list = linkedSetOf<String>()
+        accounts[pkg]?.cookie?.trim()?.takeIf { it.isNotEmpty() }?.let { list.add(it) }
+        for (acc in accounts.values) {
+            acc.cookie.trim().takeIf { it.isNotEmpty() }?.let { list.add(it) }
+        }
+        return list.toList()
+    }
+
+    private fun resolveShareTarget(
+        rawPlaceId: String,
+        rawJobId: String,
+        cookies: List<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ResolvedTarget {
+        val rawKey = "$rawPlaceId|$rawJobId"
+        if (!rawJobId.startsWith("share-")) {
+            return ResolvedTarget(rawKey, rawPlaceId, rawJobId)
+        }
+        val code = rawJobId.removePrefix("share-").trim()
+        if (code.isEmpty()) return ResolvedTarget(rawKey, rawPlaceId, rawJobId)
+
+        val cached = synchronized(shareCache) {
+            val entry = shareCache[code]
+            if (entry != null && nowMs - entry.fetchedAtMs < 300_000L) entry.resolved else null
+        }
+        val resolved = cached ?: if (cookies.isNotEmpty()) {
+            shareResolver(code, cookies)?.also { res ->
+                synchronized(shareCache) {
+                    shareCache[code] = CachedShareResolution(res, nowMs)
+                }
+            }
+        } else null
+
+        return if (resolved != null) {
+            ResolvedTarget(
+                rawKey = rawKey,
+                placeId = resolved.placeId.ifEmpty { rawPlaceId },
+                jobId = resolved.jobId.ifEmpty { rawJobId },
+            )
+        } else {
+            ResolvedTarget(rawKey, rawPlaceId, rawJobId)
+        }
+    }
+
+    private fun resolveEffectiveTarget(p: CloneProfile, cfg: RejoinConfig, nowMs: Long = System.currentTimeMillis()): ResolvedTarget {
+        val raw = rawTarget(p, cfg)
+        return resolveShareTarget(raw.placeId, raw.jobId, orderedCookiesForShare(p.packageName), nowMs)
+    }
+
+    private fun isPrivateServerTarget(raw: ResolvedTarget): Boolean {
+        val j = raw.jobId
+        return j.startsWith("share-") || j.startsWith("link-") || Regex("""^\d{10,64}$""").matches(j)
+    }
+
+    private fun shouldSwitchOnlineCloneForTarget(p: CloneProfile, raw: ResolvedTarget): Boolean {
+        if (raw.rawKey == "|") return false
+        if (p.lastTargetKey.isNotEmpty()) return p.lastTargetKey != raw.rawKey
+        return isPrivateServerTarget(raw)
     }
 
     private fun ensureAutoGridOnWatchdogEnable(): String? {
@@ -436,9 +503,10 @@ class WatchdogEngine(
                     android.resize(p.packageName, cells[p.slot - 1], launch = false)
                     keptOnline++
                 } else {
-                    val (placeId, jobId) = effectiveTarget(p, cfg)
-                    android.resize(p.packageName, cells[p.slot - 1], launch = true, placeId = placeId, jobId = jobId)
                     val nowMs = System.currentTimeMillis()
+                    val target = resolveEffectiveTarget(p, cfg, nowMs)
+                    p.lastTargetKey = target.rawKey
+                    android.resize(p.packageName, cells[p.slot - 1], launch = true, placeId = target.placeId, jobId = target.jobId)
                     health[p.packageName] = HealthTracker(lastCheckMs = nowMs, lastLaunchMs = nowMs)
                     p.healthState = "booting"
                     p.healthMessage = "Đang khởi chạy vào lưới."
@@ -497,9 +565,10 @@ class WatchdogEngine(
         profile.healthState = "booting"
         profile.healthMessage = if (leaveTap != null) "Đang bấm Leave và join lại game." else "Đang khởi chạy vào game."
         val cfg = effectiveConfig()
-        val (placeId, jobId) = effectiveTarget(profile, cfg)
+        val target = resolveEffectiveTarget(profile, cfg, nowMs)
+        profile.lastTargetKey = target.rawKey
         saveState()
-        launchPackage(pkg, placeId, jobId, forceStop, leaveTap)
+        launchPackage(pkg, target.placeId, target.jobId, forceStop, leaveTap)
         val h = HealthTracker(lastCheckMs = nowMs, lastLaunchMs = nowMs)
         health[pkg] = h
         lastAnyLaunchMs = nowMs
@@ -683,15 +752,28 @@ class WatchdogEngine(
                             }
                         }
                         peers != null && peers.isNotEmpty() -> {
-                            p.healthState = "running"
-                            p.healthMessage = "Đang online trong game (${peers.size} kết nối server) — giữ nguyên."
-                            p.error = null
-                            saveState()
-                            "${p.label} đang online trong game — giữ nguyên không tắt (dùng Force nếu muốn tắt hẳn)."
+                            val raw = rawTarget(p, effectiveConfig())
+                            if (shouldSwitchOnlineCloneForTarget(p, raw)) {
+                                openProfile(pkg, forceStop = true, nowMs = nowMs)
+                                "${p.label}: Đổi sang server mới — đã tắt & mở lại vào server mới."
+                            } else {
+                                p.healthState = "running"
+                                p.healthMessage = "Đang online trong game (${peers.size} kết nối server) — giữ nguyên."
+                                p.error = null
+                                saveState()
+                                "${p.label} đang online trong game — giữ nguyên không tắt (dùng Force nếu muốn tắt hẳn)."
+                            }
                         }
                         else -> {
-                            openProfile(pkg, forceStop = false, nowMs = nowMs)
-                            "${p.label}: Đang ở sảnh; đã gửi link join vào game (không tắt app)."
+                            val raw = rawTarget(p, effectiveConfig())
+                            val prevLaunchMs = health[pkg]?.lastLaunchMs
+                            val stuckLobbyRetry = p.lastTargetKey == raw.rawKey && prevLaunchMs != null && nowMs - prevLaunchMs >= 15_000L
+                            openProfile(pkg, forceStop = stuckLobbyRetry, nowMs = nowMs)
+                            if (stuckLobbyRetry) {
+                                "${p.label}: Kẹt ở sảnh trên cùng server; đã tắt & mở lại để join lại."
+                            } else {
+                                "${p.label}: Đang ở sảnh; đã gửi link join vào game (không tắt app)."
+                            }
                         }
                     }
                 }
@@ -721,9 +803,10 @@ class WatchdogEngine(
                 val p = requireProfile(pkg)
                 p.enabled = true
                 val cfg = effectiveConfig()
-                val (placeId, jobId) = effectiveTarget(p, cfg)
                 val wasRunning = android.running(pkg)
-                android.showFullscreen(pkg, profiles.keys, placeId = placeId, jobId = jobId)
+                val target = if (wasRunning) rawTarget(p, cfg) else resolveEffectiveTarget(p, cfg, nowMs)
+                if (!wasRunning) p.lastTargetKey = target.rawKey
+                android.showFullscreen(pkg, profiles.keys, placeId = target.placeId, jobId = target.jobId)
                 val usedNative = android.nativeFloatingSupported(listOf(pkg))
                 val viaSuffix = if (usedNative) " qua nút [□] của Noka" else ""
                 if (wasRunning) {
@@ -837,6 +920,7 @@ class WatchdogEngine(
                     var screenCaptured = false
 
                     var keptOnline = 0
+                    var switchedServer = 0
                     var leftKicked = 0
                     var joinedWarm = 0
                     var openedNew = 0
@@ -868,18 +952,28 @@ class WatchdogEngine(
                             enqueueLaunch(pkg, forceStop = false, leaveTap = leaveTap)
                             leftKicked++
                         } else if (peers != null && peers.isNotEmpty()) {
-                            p.healthState = "running"
-                            p.healthMessage = "Đang online trong game (${peers.size} kết nối server) — giữ nguyên."
-                            p.error = null
-                            keptOnline++
+                            val raw = rawTarget(p, cfg)
+                            if (shouldSwitchOnlineCloneForTarget(p, raw)) {
+                                health.remove(pkg)
+                                enqueueLaunch(pkg, forceStop = true)
+                                switchedServer++
+                            } else {
+                                p.healthState = "running"
+                                p.healthMessage = "Đang online trong game (${peers.size} kết nối server) — giữ nguyên."
+                                p.error = null
+                                keptOnline++
+                            }
                         } else {
+                            val raw = rawTarget(p, cfg)
+                            val prevLaunchMs = health[pkg]?.lastLaunchMs
+                            val stuckLobbyRetry = p.lastTargetKey == raw.rawKey && prevLaunchMs != null && nowMs - prevLaunchMs >= 15_000L
                             health.remove(pkg)
-                            enqueueLaunch(pkg, forceStop = false)
+                            enqueueLaunch(pkg, forceStop = stuckLobbyRetry)
                             joinedWarm++
                         }
                     }
                     saveState()
-                    val toRun = leftKicked + joinedWarm + openedNew
+                    val toRun = leftKicked + joinedWarm + openedNew + switchedServer
                     if (toRun > 0) {
                         if (cfg.delayBetweenClonesSec > 0) {
                             drainLaunchQueue(nowMs)
@@ -892,6 +986,7 @@ class WatchdogEngine(
                     } else {
                         val parts = buildList {
                             if (keptOnline > 0) add("giữ nguyên $keptOnline tab online")
+                            if (switchedServer > 0) add("đổi server $switchedServer tab")
                             if (leftKicked > 0) add("bấm Leave & join lại $leftKicked tab")
                             if (joinedWarm > 0) add("join lại không tắt app $joinedWarm tab")
                             if (openedNew > 0) add("mở mới $openedNew tab")
@@ -1150,9 +1245,10 @@ class WatchdogEngine(
         h.disconnectSinceMs = null
         h.socketLostSinceMs = null
         h.missing = 0
-        val (placeId, jobId) = effectiveTarget(p, cfg)
+        val target = resolveEffectiveTarget(p, cfg, nowMs)
         return try {
-            launchPackage(pkg, placeId, jobId, forceStop, leaveTap)
+            launchPackage(pkg, target.placeId, target.jobId, forceStop, leaveTap)
+            p.lastTargetKey = target.rawKey
             h.lastLaunchMs = nowMs
             lastAnyLaunchMs = nowMs
             lastAnyLaunchPkg = pkg
@@ -1248,7 +1344,7 @@ class WatchdogEngine(
         h.disconnectSinceMs = null
         h.socketLostSinceMs = null
         h.missing = 0
-        val (placeId, jobId) = effectiveTarget(p, cfg)
+        val raw = rawTarget(p, cfg)
         h.lastLaunchMs = nowMs
         lastAnyLaunchMs = nowMs
         lastAnyLaunchPkg = pkg
@@ -1257,7 +1353,7 @@ class WatchdogEngine(
         p.healthState = "booting"
         p.healthMessage = reason
         p.error = null
-        return DeferredLaunch(pkg, placeId, jobId, forceStop, reason, epoch, fromQueue, leaveTap)
+        return DeferredLaunch(pkg, raw.placeId, raw.jobId, forceStop, reason, epoch, fromQueue, leaveTap, rawKey = raw.rawKey)
     }
 
     private fun pickReadyQueuedLaunchLocked(nowMs: Long, cfg: RejoinConfig, epoch: Long): DeferredLaunch? {
@@ -1274,13 +1370,13 @@ class WatchdogEngine(
                     p.error = null
                     p.healthState = "booting"
                     p.healthMessage = launchMsg
-                    val (placeId, jobId) = effectiveTarget(p, cfg)
+                    val raw = rawTarget(p, cfg)
                     h.lastLaunchMs = nowMs
                     lastAnyLaunchMs = nowMs
                     lastAnyLaunchPkg = item.packageName
                     p.lastRejoinAt = System.currentTimeMillis()
                     saveState()
-                    return DeferredLaunch(item.packageName, placeId, jobId, item.forceStop, launchMsg, epoch, fromQueue = true, leaveTap = item.leaveTap)
+                    return DeferredLaunch(item.packageName, raw.placeId, raw.jobId, item.forceStop, launchMsg, epoch, fromQueue = true, leaveTap = item.leaveTap, rawKey = raw.rawKey)
                 }
                 return null
             }
@@ -1291,14 +1387,17 @@ class WatchdogEngine(
 
     private fun executeDeferredLaunch(launch: DeferredLaunch, stateLock: Any, launchLock: Any) {
         synchronized(launchLock) {
+            val cookies: List<String>
             synchronized(stateLock) {
                 if (launch.epoch != launchEpoch.get()) return
                 val p = profiles[launch.pkg] ?: return
                 if (!p.enabled || !p.autoReopen) return
                 if (!launch.fromQueue && !watch) return
+                cookies = orderedCookiesForShare(launch.pkg)
             }
+            val resolved = resolveShareTarget(launch.placeId, launch.jobId, cookies)
             try {
-                launchPackage(launch.pkg, launch.placeId, launch.jobId, launch.forceStop, launch.leaveTap)
+                launchPackage(launch.pkg, resolved.placeId, resolved.jobId, launch.forceStop, launch.leaveTap)
                 synchronized(stateLock) {
                     val p = profiles[launch.pkg] ?: return@synchronized
                     val doneNow = System.currentTimeMillis()
@@ -1310,6 +1409,7 @@ class WatchdogEngine(
                     lastAnyLaunchMs = doneNow
                     lastAnyLaunchPkg = launch.pkg
                     p.lastRejoinAt = doneNow
+                    p.lastTargetKey = resolved.rawKey.ifEmpty { launch.rawKey }
                     p.error = null
                     saveState()
                 }

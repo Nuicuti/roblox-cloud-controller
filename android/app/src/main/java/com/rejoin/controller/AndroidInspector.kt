@@ -1845,6 +1845,11 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             return started.taskId
         }
 
+        if (launch) {
+            open(pkg, freeform = false, placeId = placeId, jobId = jobId)
+            Thread.sleep(200)
+        }
+
         focusPackage(pkg)
         Thread.sleep(180)
         var ws = currentNokaWindowSet(pkg)
@@ -1855,9 +1860,7 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             cur = ws?.mainFrame
         }
         if (cur == null) {
-            if (launch) {
-                open(pkg, freeform = false, placeId = placeId, jobId = jobId)
-            } else if (resizeDiag == null) {
+            if (resizeDiag == null) {
                 resizeDiag = "Ô1 Đã lưu cấu hình Noka; chờ cửa sổ sẵn sàng"
             }
             return existing?.taskId ?: 1

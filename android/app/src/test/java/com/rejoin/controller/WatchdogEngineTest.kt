@@ -74,9 +74,27 @@ class WatchdogEngineTest {
         assertFalse(ConfigLimits.isAllowedPackage("com.rejoin.controller"))
         assertEquals("roblox://experiences/start?placeId=1730877806", ConfigLimits.buildRobloxUri("1730877806"))
         assertEquals("roblox://placeId=1730877806&gameInstanceId=abc-123", ConfigLimits.buildRobloxUri("1730877806", "abc-123"))
-        assertEquals("roblox://placeId=2809202155&linkCode=1234567890123456", ConfigLimits.buildRobloxUri("2809202155", "1234567890123456"))
-        assertEquals("https://www.roblox.com/share?code=ab12cd34ef56&type=Server", ConfigLimits.buildRobloxUri("", "share-ab12cd34ef56"))
+        assertEquals("roblox://experiences/start?placeId=2809202155&linkCode=1234567890123456", ConfigLimits.buildRobloxUri("2809202155", "1234567890123456"))
+        assertEquals("roblox://experiences/start?placeId=2809202155&linkCode=abcd1234", ConfigLimits.buildRobloxUri("2809202155", "link-abcd1234"))
+        assertEquals("roblox://navigation/share_links?code=ab12cd34ef56&type=Server", ConfigLimits.buildRobloxUri("", "share-ab12cd34ef56"))
         assertEquals("roblox://placeId=1730877806&gameInstanceId=abc-123", ConfigLimits.buildRobloxUri("1730877806", "abc-123"))
+
+        val resolvedVip = ConfigLimits.parseResolvedShareLinkJson(
+            """{"privateServerInviteData":{"placeId":107573139811370,"linkCode":"98765432109876543210987654321098"}}""",
+        )
+        assertEquals(ResolvedShareTarget("107573139811370", "98765432109876543210987654321098"), resolvedVip)
+        assertEquals(
+            "roblox://experiences/start?placeId=107573139811370&linkCode=98765432109876543210987654321098",
+            ConfigLimits.buildRobloxUri(resolvedVip!!.placeId, resolvedVip.jobId),
+        )
+        val resolvedAlphaVip = ConfigLimits.parseResolvedShareLinkJson(
+            """{"privateServerInviteData":{"placeId":107573139811370,"linkCode":"vipAlpha99"}}""",
+        )
+        assertEquals(ResolvedShareTarget("107573139811370", "link-vipAlpha99"), resolvedAlphaVip)
+        assertEquals(
+            "roblox://experiences/start?placeId=107573139811370&linkCode=vipAlpha99",
+            ConfigLimits.buildRobloxUri(resolvedAlphaVip!!.placeId, resolvedAlphaVip.jobId),
+        )
 
         assertTrue(AndroidInspector.boundsMatch(RectBounds(6, 32, 634, 350), RectBounds(8, 32, 632, 350)))
         assertFalse(AndroidInspector.boundsMatch(RectBounds(6, 32, 800, 350), RectBounds(6, 32, 634, 350)))
@@ -961,5 +979,106 @@ class WatchdogEngineTest {
         assertEquals(GridSettings(rows = 2, cols = 2, gap = 4, top = 24, bottom = 44), engine.grid)
         assertTrue(closed.isEmpty())
         assertEquals(listOf("premium.nokaA" to false, "premium.nokaB" to false), resized)
+    }
+
+    @Test
+    fun `share link VIP resolves with clone cookies, launches lobby clones, and switches online clones when target changes`() {
+        val dir = tempFolder.newFolder("share-vip-resolve")
+        val crypto = CryptoStore(dir)
+        val sealed = sealAccountsWithPublicKey(
+            crypto.publicKeyBase64(),
+            listOf(
+                mapOf("package" to "premium.nokaA", "username" to "acc1", "password" to "", "cookie" to "cookie-A"),
+                mapOf("package" to "premium.nokaB", "username" to "acc2", "password" to "", "cookie" to "cookie-B"),
+            ),
+        )
+        val opened = mutableListOf<Triple<String, String, String>>()
+        val closed = mutableListOf<String>()
+        val peersByPkg = mutableMapOf(
+            "premium.nokaA" to setOf(UdpPeer("01020304", 53640)),
+            "premium.nokaB" to emptySet(),
+        )
+        val dev = object : AndroidDevice {
+            override fun packages() = listOf("premium.nokaA", "premium.nokaB")
+            override fun running(pkg: String) = true
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun udpPeers(pkg: String) = peersByPkg[pkg] ?: emptySet()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun nativeFloatingSupported(pkgs: Collection<String>) = false
+            override fun freeformSupported() = true
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {
+                opened.add(Triple(pkg, placeId, jobId))
+            }
+            override fun close(pkg: String) { closed.add(pkg) }
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
+                if (launch) opened.add(Triple(pkg, placeId, jobId))
+                return 1
+            }
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "10"
+        }
+        var resolverCalls = 0
+        val engine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            shareResolver = { code, cookies ->
+                resolverCalls++
+                assertTrue(cookies.isNotEmpty())
+                when (code) {
+                    "2aa85796b6c08147bf2b4eb4e4d3970d" -> ResolvedShareTarget("107573139811370", "998877665544332211")
+                    "newworld123456" -> ResolvedShareTarget("107573139811370", "112233445566778899")
+                    else -> null
+                }
+            },
+        )
+        engine.scan()
+        engine.execute(JSONObject().put("action", "set_accounts").put("sealed", sealed))
+
+        // 1) Joining a Share VIP link switches online nokaA (different/unknown prior server) and joins warm nokaB using resolved linkCode.
+        val cfg1 = RejoinConfig(enabled = true, placeId = "", jobId = "share-2aa85796b6c08147bf2b4eb4e4d3970d", delayBetweenClonesSec = 0)
+        engine.execute(JSONObject().put("action", "set_rejoin_config").put("config", cfg1.toJson()), nowMs = 1_000)
+        val msg1 = engine.execute(JSONObject().put("action", "rejoin_all"), nowMs = 2_000)
+        assertTrue(msg1.contains("đổi server 1"))
+        assertTrue(msg1.contains("join lại không tắt app 1"))
+        assertEquals(listOf("premium.nokaA"), closed)
+        assertEquals(1, resolverCalls) // 5-min cache reuses resolved Share link across clones
+        assertEquals(
+            listOf(
+                Triple("premium.nokaA", "107573139811370", "998877665544332211"),
+                Triple("premium.nokaB", "107573139811370", "998877665544332211"),
+            ),
+            opened,
+        )
+
+        // 2) Once both are online in that exact SVV server, smart rejoin keeps both untouched.
+        opened.clear()
+        closed.clear()
+        peersByPkg["premium.nokaB"] = setOf(UdpPeer("01020304", 53641))
+        val msg2 = engine.execute(JSONObject().put("action", "rejoin_all"), nowMs = 5_000)
+        assertTrue(msg2.contains("giữ nguyên"))
+        assertTrue(opened.isEmpty())
+        assertTrue(closed.isEmpty())
+
+        // 3) Pasting a new Share VIP link switches both online clones into the new private server.
+        val cfg2 = RejoinConfig(enabled = true, placeId = "", jobId = "share-newworld123456", delayBetweenClonesSec = 0)
+        engine.execute(JSONObject().put("action", "set_rejoin_config").put("config", cfg2.toJson()), nowMs = 6_000)
+        val msg3 = engine.execute(JSONObject().put("action", "rejoin_all"), nowMs = 7_000)
+        assertTrue(msg3.contains("đổi server 2"))
+        assertEquals(2, resolverCalls)
+        assertEquals(listOf("premium.nokaA", "premium.nokaB"), closed)
+        assertEquals(
+            listOf(
+                Triple("premium.nokaA", "107573139811370", "112233445566778899"),
+                Triple("premium.nokaB", "107573139811370", "112233445566778899"),
+            ),
+            opened,
+        )
     }
 }

@@ -50,6 +50,10 @@ test('parses Roblox Place URLs, privateServerLinkCode, gameInstanceId, and Share
     parseRobloxServerLink('https://www.roblox.com/share?code=9f8e7d6c5b4a3210&type=Server'),
     { placeId: '', jobId: 'share-9f8e7d6c5b4a3210' },
   );
+  assert.deepEqual(
+    parseRobloxServerLink('roblox://navigation/share_links?code=2aa85796b6c08147bf2b4eb4e4d3970d&type=Server'),
+    { placeId: '', jobId: 'share-2aa85796b6c08147bf2b4eb4e4d3970d' },
+  );
   assert.equal(formatRobloxTarget('', 'share-9f8e7d6c5b4a3210'), 'Link Share (9f8e7d6c…)');
 });
 
