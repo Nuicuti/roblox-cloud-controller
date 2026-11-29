@@ -752,6 +752,31 @@ object AndroidInspector {
         )
     }
 
+    fun parseSelfRamMb(
+        smapsRollupText: String?,
+        statusText: String?,
+        fallbackPssMb: Int? = null,
+    ): Int? {
+        if (!smapsRollupText.isNullOrEmpty()) {
+            val m = Regex("""^Pss:\s+(\d+)\s*kB""", RegexOption.MULTILINE).find(smapsRollupText)
+            val kb = m?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (kb != null && kb > 0L) {
+                return ((kb + 512L) / 1024L).toInt().coerceAtLeast(1)
+            }
+        }
+        if (fallbackPssMb != null && fallbackPssMb > 0) {
+            return fallbackPssMb
+        }
+        if (!statusText.isNullOrEmpty()) {
+            val m = Regex("""^VmRSS:\s+(\d+)\s*kB""", RegexOption.MULTILINE).find(statusText)
+            val kb = m?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (kb != null && kb > 0L) {
+                return ((kb + 512L) / 1024L).toInt().coerceAtLeast(1)
+            }
+        }
+        return null
+    }
+
     fun parseProcMeminfo(
         meminfoText: String?,
         totalHintMb: Int = 0,
@@ -759,6 +784,7 @@ object AndroidInspector {
         lowMemory: Boolean = false,
         cpuCores: Int = 1,
         loadAvgText: String? = null,
+        appRamMb: Int? = null,
     ): SystemMemInfo? {
         val kb = mutableMapOf<String, Long>()
         if (!meminfoText.isNullOrEmpty()) {
@@ -791,6 +817,7 @@ object AndroidInspector {
             cpuCores = cpuCores.coerceAtLeast(1),
             load1m = load1m,
             lowMemory = lowMemory,
+            appRamMb = appRamMb,
         )
     }
 
@@ -826,6 +853,7 @@ data class SystemMemInfo(
     val cpuCores: Int = 1,
     val load1m: Double = 0.0,
     val lowMemory: Boolean = false,
+    val appRamMb: Int? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("totalMb", totalMb)
@@ -836,6 +864,7 @@ data class SystemMemInfo(
         put("cpuCores", cpuCores)
         put("load1m", Math.round(load1m * 100.0) / 100.0)
         put("lowMemory", lowMemory)
+        appRamMb?.let { put("appRamMb", it) }
     }
 }
 
@@ -956,7 +985,21 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             ""
         }
         val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-        return AndroidInspector.parseProcMeminfo(memText, totalHint, availHint, lowMem, cores, loadText)
+        val smapsText = try { File("/proc/self/smaps_rollup").readText() } catch (_: Exception) { null }
+        val statusText = if (smapsText == null) {
+            try { File("/proc/self/status").readText() } catch (_: Exception) { null }
+        } else null
+        val dbgPssMb = if (smapsText == null) {
+            try {
+                val mi = android.os.Debug.MemoryInfo()
+                android.os.Debug.getMemoryInfo(mi)
+                (mi.totalPss / 1024).takeIf { it > 0 }
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        val selfRamMb = AndroidInspector.parseSelfRamMb(smapsText, statusText, dbgPssMb)
+        return AndroidInspector.parseProcMeminfo(memText, totalHint, availHint, lowMem, cores, loadText, selfRamMb)
     }
 
     override fun processRssMb(pkgs: Collection<String>): Map<String, Int> {
@@ -1397,16 +1440,14 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
 
     private fun ensureRuntimeFreeformFlags() {
         if (flagsEnsured) return
-        val cmds = listOf(
+        val script = listOf(
             "/system/bin/settings put global enable_freeform_support 1",
             "/system/bin/settings put global force_resizable_activities 1",
             "/system/bin/settings put global hidden_api_policy 1",
             "/system/bin/settings put global hidden_api_policy_p_apps 1",
             "/system/bin/settings put global hidden_api_policy_pre_p_apps 1",
-        )
-        for (c in cmds) {
-            RootShell.runRaw(c, check = false, timeoutSec = 3)
-        }
+        ).joinToString("; ")
+        RootShell.runRaw(script, check = false, timeoutSec = 5)
         flagsEnsured = true
     }
 

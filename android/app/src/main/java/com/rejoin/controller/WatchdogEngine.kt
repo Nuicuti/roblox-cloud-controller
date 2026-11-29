@@ -1762,10 +1762,22 @@ class WatchdogEngine(
     }
 
     fun collectTelemetryInputs(pkgs: Collection<String>, includeDiag: Boolean = false): TelemetryInputs {
-        val tasks = try { AndroidInspector.parseTasks(android.tasks()) } catch (_: Exception) { emptyMap() }
-        val rssMap = try { android.processRssMb(pkgs) } catch (_: Exception) { emptyMap() }
-        val runningMap = try { android.runningStates(pkgs) } catch (_: Exception) { pkgs.associateWith { android.running(it) } }
+        val runningMap = if (pkgs.isEmpty()) {
+            emptyMap()
+        } else {
+            try { android.runningStates(pkgs) } catch (_: Exception) { pkgs.associateWith { android.running(it) } }
+        }
         val alivePkgs = pkgs.filter { runningMap[it] == true }
+        val tasks = if (alivePkgs.isNotEmpty()) {
+            try { AndroidInspector.parseTasks(android.tasks()) } catch (_: Exception) { emptyMap() }
+        } else {
+            emptyMap()
+        }
+        val rssMap = if (alivePkgs.isNotEmpty()) {
+            try { android.processRssMb(alivePkgs) } catch (_: Exception) { emptyMap() }
+        } else {
+            emptyMap()
+        }
         val peersMap = if (alivePkgs.isNotEmpty()) {
             try { android.allUdpPeers(alivePkgs) } catch (_: Exception) { emptyMap() }
         } else {

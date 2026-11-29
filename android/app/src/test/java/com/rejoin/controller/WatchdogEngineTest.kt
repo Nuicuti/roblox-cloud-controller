@@ -1111,4 +1111,80 @@ class WatchdogEngineTest {
             opened,
         )
     }
+
+    @Test
+    fun `idle telemetry skips heavy dumpsys and ps queries, reports appRamMb, and persistent root script wraps exit codes`() {
+        // 1) Persistent RootShell script + sentinel parser verification.
+        val script = RootShell.buildSessionScript("echo ok; false", "__REJOIN_EOF_abc123__")
+        assertTrue(script.contains("</dev/null || __rc=\$?"))
+        assertTrue(script.contains("'__REJOIN_EOF_abc123__:'\"\$__rc\""))
+        assertEquals(0, RootShell.parseSentinelLine("__REJOIN_EOF_abc123__:0", "__REJOIN_EOF_abc123__"))
+        assertEquals(127, RootShell.parseSentinelLine("__REJOIN_EOF_abc123__:127", "__REJOIN_EOF_abc123__"))
+        assertEquals(null, RootShell.parseSentinelLine("regular output", "__REJOIN_EOF_abc123__"))
+
+        // 2) Self RAM parser reads smaps_rollup Pss / fallback PSS / status VmRSS and serializes appRamMb.
+        assertEquals(42, AndroidInspector.parseSelfRamMb("Pss:               42600 kB\nRss: 60000 kB", null))
+        assertEquals(39, AndroidInspector.parseSelfRamMb(null, "Name:\trejoin\nVmRSS:\t   39800 kB\n"))
+        assertEquals(35, AndroidInspector.parseSelfRamMb(null, "VmRSS:\t   40000 kB", fallbackPssMb = 35))
+        val memJson = SystemMemInfo(totalMb = 7190, availMb = 6650, usedMb = 540, appRamMb = 38).toJson()
+        assertEquals(38, memJson.getInt("appRamMb"))
+
+        // 3) Idle telemetry avoids heavy tasks/ps/udp IPC when no clone is running, and scopes ps to alive clones only.
+        val dir = tempFolder.newFolder("idle-telemetry")
+        val crypto = CryptoStore(dir)
+        val runningSet = mutableSetOf<String>()
+        var taskCalls = 0
+        var rssCalls = 0
+        var lastRssPkgs: List<String> = emptyList()
+        var peerCalls = 0
+        val dev = object : AndroidDevice {
+            override fun packages() = listOf("premium.nokaA", "premium.nokaB")
+            override fun running(pkg: String) = pkg in runningSet
+            override fun runningStates(pkgs: Collection<String>) = pkgs.associateWith { it in runningSet }
+            override fun tasks(): String {
+                taskCalls++
+                return ""
+            }
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun allUdpPeers(pkgs: Collection<String>): Map<String, Set<UdpPeer>> {
+                peerCalls++
+                return pkgs.associateWith { emptySet() }
+            }
+            override fun processRssMb(pkgs: Collection<String>): Map<String, Int> {
+                rssCalls++
+                lastRssPkgs = pkgs.toList()
+                return pkgs.associateWith { 450 }
+            }
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {}
+            override fun close(pkg: String) {}
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String) = 1
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "10"
+        }
+        val engine = WatchdogEngine(storageDir = dir, android = dev, crypto = crypto)
+        engine.scan()
+
+        // No clones running -> zero tasks(), zero ps(), zero udpPeers() calls!
+        val idleInputs = engine.collectTelemetryInputs(engine.profiles.keys, includeDiag = false)
+        assertEquals(0, taskCalls)
+        assertEquals(0, rssCalls)
+        assertEquals(0, peerCalls)
+        assertTrue(idleInputs.rssMap.isEmpty())
+
+        // One clone running -> tasks/ps/udp run and only query the running package.
+        runningSet.add("premium.nokaA")
+        val activeInputs = engine.collectTelemetryInputs(engine.profiles.keys, includeDiag = false)
+        assertEquals(1, taskCalls)
+        assertEquals(1, rssCalls)
+        assertEquals(1, peerCalls)
+        assertEquals(listOf("premium.nokaA"), lastRssPkgs)
+        assertEquals(450, activeInputs.rssMap["premium.nokaA"])
+    }
 }

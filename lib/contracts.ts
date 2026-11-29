@@ -154,6 +154,7 @@ export type Device = {
       cpuCores?: number;
       load1m?: number;
       lowMemory?: boolean;
+      appRamMb?: number;
     };
     rejoinConfig?: RejoinConfig;
     optimization?: {

@@ -53,6 +53,7 @@ class RejoinForegroundService : Service() {
     override fun onDestroy() {
         running = false
         worker?.interrupt()
+        RootShell.shutdown()
         wakeLock?.let { if (it.isHeld) it.release() }
         isRunning = false
         appendLog("Đã dừng dịch vụ chạy ngầm.")
@@ -140,6 +141,7 @@ class RejoinForegroundService : Service() {
         }
 
         var lastReportMs = 0L
+        var lastAnyAlive = true
         var lastMetaCheckMs = 0L
         var paired = false
         var retryStep = 0
@@ -184,7 +186,7 @@ class RejoinForegroundService : Service() {
                 try {
                     synchronized(wakeLockObj) {
                         if (!wakePending.get()) {
-                            val waitMs = if (engine.streamConnected) 3000L else 1200L
+                            val waitMs = if (engine.streamConnected) 15_000L else 1200L
                             wakeLockObj.wait(waitMs)
                         }
                         wakePending.set(false)
@@ -278,9 +280,11 @@ class RejoinForegroundService : Service() {
                 }
 
                 val now = System.currentTimeMillis()
-                if (now - lastReportMs > 12_000L && !shouldYield()) {
+                val reportIntervalMs = if (engine.watch || lastAnyAlive) 12_000L else 25_000L
+                if (now - lastReportMs > reportIntervalMs && !shouldYield()) {
                     val pkgsSnap = synchronized(engineLock) { engine.profiles.keys.toList() }
                     val inputs = engine.collectTelemetryInputs(pkgsSnap, includeDiag = false)
+                    lastAnyAlive = inputs.runningMap.values.any { it }
                     val fastTele = synchronized(engineLock) { engine.buildTelemetryFromInputs(inputs, includeDiag = false) }
                     try {
                         firebase.device("telemetry", "PUT", fastTele)

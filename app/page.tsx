@@ -843,6 +843,9 @@ export default function Dashboard() {
                             · ZRAM/Swap: {fmtGb(swapUsedMb)} / {fmtGb(mem.swapTotalMb ?? 0)}
                           </span>
                         ) : null}
+                        {typeof mem.appRamMb === "number" && mem.appRamMb > 0 ? (
+                          <span style={{ color: "#8e96a8" }}> · Controller: {mem.appRamMb} MB</span>
+                        ) : null}
                       </span>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         {current.telemetry.streamConnected !== undefined && (
