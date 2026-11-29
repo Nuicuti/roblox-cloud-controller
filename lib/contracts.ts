@@ -46,7 +46,7 @@ export const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open_all") }).strict(),
   z.object({ action: z.literal("rejoin_all"), force: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("close_all") }).strict(),
-  z.object({ action: z.literal("status") }).strict(),
+  z.object({ action: z.literal("status"), force: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("set_watch"), enabled: z.boolean() }).strict(),
   z.object({ action: z.literal("set_rejoin_config"), config: rejoinConfigSchema }).strict(),
   z.object({ action: z.literal("profile"), profile: profileSchema }).strict(),
@@ -115,7 +115,7 @@ export type Profile = z.infer<typeof profileSchema> & {
   cookieStatus?: "valid" | "invalid" | "unverified";
   sqliteStatus?: "written" | "failed" | "none";
   appStatus?: "running" | "stopped";
-  loginStatus?: "unverified_ingame" | "logged_in" | "manual_verification_required";
+  loginStatus?: "unverified_ingame" | "logged_in" | "logged_out" | "manual_verification_required";
   healthState?: HealthState;
   healthMessage?: string;
   retryCount?: number;

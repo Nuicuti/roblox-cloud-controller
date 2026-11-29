@@ -1213,4 +1213,106 @@ class WatchdogEngineTest {
         assertEquals(listOf("premium.nokaA"), lastRssPkgs)
         assertEquals(450, activeInputs.rssMap["premium.nokaA"])
     }
+
+    @Test
+    fun `extracts SQLite cookies, tracks logged_in vs logged_out, and restores backed-up cookies across Noka ARX reinstall`() {
+        val dir = tempFolder.newFolder("cookie-db-backup-arx")
+        val crypto = CryptoStore(dir)
+        val installedPkgs = mutableListOf("premium.nokaA", "premium.nokaB")
+        val probes = mutableMapOf(
+            "premium.nokaA" to CookieInstaller.SqliteCookieProbe(
+                supported = true,
+                hasDb = true,
+                cookieValue = "_|WARNING:cookie_from_db_1",
+                cookieStatus = "valid",
+                username = "PlayerOne",
+            ),
+            "premium.nokaB" to CookieInstaller.SqliteCookieProbe(
+                supported = true,
+                hasDb = false,
+            ),
+        )
+        val injected = mutableListOf<Pair<String, String>>()
+        val opened = mutableListOf<String>()
+        val accMap = mutableMapOf<String, List<String>>()
+        val dev = object : AndroidDevice {
+            override fun packages() = installedPkgs.toList()
+            override fun running(pkg: String) = pkg in accMap
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = accMap.takeIf { it.isNotEmpty() }
+            override fun probeCookieDb(pkg: String, verifyRemote: Boolean) =
+                probes[pkg] ?: CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun freeformSupported() = true
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {
+                opened.add(pkg)
+            }
+            override fun close(pkg: String) {}
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
+                if (launch) opened.add(pkg)
+                return 1
+            }
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "10"
+        }
+        val engine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            cookieWriter = { acc ->
+                injected.add(acc.packageName to acc.cookie)
+                CookieInstaller.InstallResult("valid", "Đã nạp cookie vào SQLite (${acc.username}).")
+            },
+        )
+
+        // 1) Status deep check reads SQLite DBs: nokaA is logged_in and backed up; nokaB has empty/missing DB -> logged_out.
+        engine.scan()
+        val statusMsg = engine.execute(JSONObject().put("action", "status").put("force", true))
+        assertTrue(statusMsg.contains("1 đã đăng nhập"))
+        assertTrue(statusMsg.contains("1 chưa đăng nhập"))
+        assertEquals("logged_in", engine.profiles["premium.nokaA"]?.loginStatus)
+        assertEquals("PlayerOne", engine.profiles["premium.nokaA"]?.username)
+        assertEquals("_|WARNING:cookie_from_db_1", engine.accounts["premium.nokaA"]?.cookie)
+        assertEquals("logged_out", engine.profiles["premium.nokaB"]?.loginStatus)
+        assertEquals("none", engine.profiles["premium.nokaB"]?.sqliteStatus)
+
+        // 2) Vietnamese Roblox landing screen ("Tạo Tài khoản" + "Đăng nhập") marks logged_out and pauses watchdog safely.
+        accMap["premium.nokaB"] = listOf("Tạo Tài khoản", "Đăng nhập")
+        engine.profiles["premium.nokaB"]?.enabled = true
+        engine.execute(
+            JSONObject().put("action", "set_rejoin_config").put(
+                "config",
+                RejoinConfig(enabled = true, placeId = "107573139811370", bootGraceSec = 10, checkIntervalSec = 5, delayAfterLaunchSec = 0, delayBetweenClonesSec = 0).toJson(),
+            ),
+        )
+        engine.watchdog(50_000)
+        assertEquals("logged_out", engine.profiles["premium.nokaB"]?.loginStatus)
+        assertEquals("auth_required", engine.profiles["premium.nokaB"]?.healthState)
+
+        // 3) User switches from Noka PREMIUM to newly installed Noka ARX (new package names, empty SQLite DBs).
+        installedPkgs.clear()
+        installedPkgs.addAll(listOf("arx.nokaA", "arx.nokaB"))
+        probes.clear()
+        accMap.clear()
+        engine.scan()
+        assertFalse("premium.nokaA" in engine.profiles)
+        assertTrue("arx.nokaA" in engine.profiles)
+        assertEquals(1, engine.profiles["arx.nokaA"]?.slot)
+        assertEquals("logged_out", engine.profiles["arx.nokaA"]?.loginStatus)
+        assertEquals("_|WARNING:cookie_from_db_1", engine.accounts["arx.nokaA"]?.cookie)
+        assertEquals("PlayerOne", engine.profiles["arx.nokaA"]?.username)
+
+        // 4) One click login_all injects the backed-up SQLite cookie into fresh arx.nokaA and opens it logged in.
+        val loginMsg = engine.execute(JSONObject().put("action", "login_all"), nowMs = 60_000)
+        assertTrue(loginMsg.contains("PlayerOne"))
+        assertEquals(listOf("arx.nokaA" to "_|WARNING:cookie_from_db_1"), injected)
+        assertEquals(listOf("arx.nokaA"), opened)
+        assertEquals("logged_in", engine.profiles["arx.nokaA"]?.loginStatus)
+    }
 }

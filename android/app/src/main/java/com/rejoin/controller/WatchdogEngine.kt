@@ -49,6 +49,8 @@ data class TelemetryInputs(
     val freeform: Boolean,
     val accessibilityEnabled: Boolean,
     val diag: JSONObject?,
+    val cookieDbPresence: Map<String, Boolean> = emptyMap(),
+    val accTexts: Map<String, List<String>>? = null,
 )
 
 class WatchdogEngine(
@@ -103,6 +105,7 @@ class WatchdogEngine(
     val profiles = linkedMapOf<String, CloneProfile>()
     val excludedPackages = linkedSetOf<String>()
     val accounts = linkedMapOf<String, AccountRecord>()
+    val slotAccounts = linkedMapOf<Int, AccountRecord>()
     val journal = linkedMapOf<String, JSONObject>()
     val health = linkedMapOf<String, HealthTracker>()
     val launchQueue = ArrayDeque<QueuedLaunch>()
@@ -190,6 +193,7 @@ class WatchdogEngine(
         try {
             val obj = JSONObject(accountsFile.readText())
             for (pkg in obj.keys()) {
+                if (pkg == "_slots") continue
                 val r = obj.getJSONObject(pkg)
                 accounts[pkg] = AccountRecord(
                     packageName = r.getString("package"),
@@ -197,6 +201,24 @@ class WatchdogEngine(
                     password = r.optString("password", ""),
                     cookie = r.optString("cookie", ""),
                 )
+            }
+            obj.optJSONObject("_slots")?.let { slotsObj ->
+                for (slotKey in slotsObj.keys()) {
+                    val slotNum = slotKey.toIntOrNull() ?: continue
+                    val r = slotsObj.optJSONObject(slotKey) ?: continue
+                    slotAccounts[slotNum] = AccountRecord(
+                        packageName = r.optString("package", ""),
+                        username = r.optString("username", ""),
+                        password = r.optString("password", ""),
+                        cookie = r.optString("cookie", ""),
+                    )
+                }
+            }
+            for ((pkg, p) in profiles) {
+                val acc = accounts[pkg] ?: continue
+                if (!slotAccounts.containsKey(p.slot) && (acc.cookie.isNotEmpty() || acc.password.isNotEmpty())) {
+                    slotAccounts[p.slot] = acc
+                }
             }
         } catch (_: Exception) {
         }
@@ -213,7 +235,94 @@ class WatchdogEngine(
                 put("cookie", a.cookie)
             })
         }
+        if (slotAccounts.isNotEmpty()) {
+            val slotsObj = JSONObject()
+            slotAccounts.forEach { (slot, a) ->
+                slotsObj.put(slot.toString(), JSONObject().apply {
+                    put("package", a.packageName)
+                    put("username", a.username)
+                    put("password", a.password)
+                    put("cookie", a.cookie)
+                })
+            }
+            obj.put("_slots", slotsObj)
+        }
         atomicWrite(accountsFile, obj.toString())
+    }
+
+    private fun rememberAccountLocked(p: CloneProfile, rec: AccountRecord) {
+        accounts[p.packageName] = rec
+        if (rec.cookie.isNotEmpty() || rec.password.isNotEmpty() || rec.username.isNotEmpty()) {
+            slotAccounts[p.slot] = rec
+        }
+        if (rec.username.isNotEmpty()) {
+            p.username = rec.username
+        }
+    }
+
+    private fun effectiveAccountFor(p: CloneProfile): AccountRecord? {
+        val direct = accounts[p.packageName]
+        if (direct != null && direct.cookie.isNotEmpty()) return direct
+        val slotAcc = slotAccounts[p.slot]
+        if (slotAcc != null && (slotAcc.cookie.isNotEmpty() || slotAcc.password.isNotEmpty())) {
+            return AccountRecord(
+                packageName = p.packageName,
+                username = direct?.username?.ifEmpty { slotAcc.username } ?: slotAcc.username,
+                password = direct?.password?.ifEmpty { slotAcc.password } ?: slotAcc.password,
+                cookie = direct?.cookie?.ifEmpty { slotAcc.cookie } ?: slotAcc.cookie,
+            )
+        }
+        return direct
+    }
+
+    private fun syncProfileFromCookieDb(
+        p: CloneProfile,
+        verifyRemote: Boolean,
+        extractIntoVault: Boolean,
+    ): String? {
+        val probe = try {
+            android.probeCookieDb(p.packageName, verifyRemote = verifyRemote)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!probe.supported) return null
+        if (!probe.hasDb || probe.cookieValue.isEmpty()) {
+            p.sqliteStatus = "none"
+            p.loginStatus = "logged_out"
+            p.loginMessage = "Chưa đăng nhập trong kho SQLite của bản clone này."
+            return "logged_out"
+        }
+        if (probe.cookieStatus == "invalid") {
+            p.sqliteStatus = "written"
+            p.cookieStatus = "invalid"
+            p.loginStatus = "logged_out"
+            p.loginMessage = "Cookie trong SQLite đã hết hạn (401) — cần đăng nhập lại."
+            return "invalid"
+        }
+        p.sqliteStatus = "written"
+        if (probe.cookieStatus == "valid") {
+            p.cookieStatus = "valid"
+            if (probe.username.isNotEmpty()) p.username = probe.username
+        } else if (p.cookieStatus == null || p.cookieStatus == "invalid") {
+            p.cookieStatus = "unverified"
+        }
+        p.loginStatus = "logged_in"
+        if (extractIntoVault || accounts[p.packageName]?.cookie.isNullOrEmpty()) {
+            val prev = accounts[p.packageName]
+            val merged = AccountRecord(
+                packageName = p.packageName,
+                username = probe.username.ifEmpty { prev?.username.orEmpty() }.ifEmpty { p.username },
+                password = prev?.password.orEmpty(),
+                cookie = probe.cookieValue,
+            )
+            rememberAccountLocked(p, merged)
+        }
+        p.loginMessage = if (probe.cookieStatus == "valid") {
+            "Đã đăng nhập (${p.username.ifEmpty { p.label }}) · Đã sao lưu cookie từ SQLite."
+        } else {
+            "Đã có cookie trong SQLite của Noka (đã sao lưu)."
+        }
+        return if (probe.cookieStatus == "valid") "valid" else "logged_in"
     }
 
     private fun loadJournal() {
@@ -383,6 +492,22 @@ class WatchdogEngine(
 
     fun scan(): String {
         val installed = android.packages()
+        if (installed.isNotEmpty()) {
+            val installedSet = installed.toSet()
+            val removedPkgs = profiles.keys.filter { it !in installedSet }
+            for (deadPkg in removedPkgs) {
+                val old = profiles.remove(deadPkg)
+                if (old != null) {
+                    accounts[deadPkg]?.let { acc ->
+                        if (!slotAccounts.containsKey(old.slot) && (acc.cookie.isNotEmpty() || acc.password.isNotEmpty())) {
+                            slotAccounts[old.slot] = acc
+                        }
+                    }
+                }
+                health.remove(deadPkg)
+                launchQueue.removeAll { it.packageName == deadPkg }
+            }
+        }
         val knownSlots = mapOf("free.nokaA" to 3, "free.nokaB" to 4, "free.nokaC" to 1, "free.nokaD" to 2)
         val occupied = profiles.values.map { it.slot }.toMutableSet()
         for (pkg in installed) {
@@ -400,9 +525,21 @@ class WatchdogEngine(
                 pkg.startsWith("com.roblox.client.") -> "Roblox ${pkg.removePrefix("com.roblox.client.")}"
                 else -> pkg
             }
-            val user = accounts[pkg]?.username ?: ""
+            val acc = accounts[pkg] ?: slotAccounts[slot]?.let {
+                AccountRecord(pkg, it.username, it.password, it.cookie).also { inherited -> accounts[pkg] = inherited }
+            }
+            val user = acc?.username ?: ""
             profiles[pkg] = CloneProfile(packageName = pkg, label = label, username = user, slot = slot)
         }
+        for (p in profiles.values) {
+            if (accounts[p.packageName] == null && slotAccounts[p.slot] != null) {
+                val sa = slotAccounts.getValue(p.slot)
+                accounts[p.packageName] = AccountRecord(p.packageName, sa.username, sa.password, sa.cookie)
+                if (p.username.isEmpty()) p.username = sa.username
+            }
+            syncProfileFromCookieDb(p, verifyRemote = false, extractIntoVault = true)
+        }
+        saveAccounts()
         saveState()
         if (installed.isEmpty()) {
             val diag = android.scanDiagnostics()
@@ -625,8 +762,7 @@ class WatchdogEngine(
                         password = r.password.ifEmpty { prev?.password.orEmpty() },
                         cookie = r.cookie.ifEmpty { prev?.cookie.orEmpty() },
                     )
-                    accounts[r.packageName] = merged
-                    profiles.getValue(r.packageName).username = merged.username
+                    rememberAccountLocked(profiles.getValue(r.packageName), merged)
                 }
                 saveAccounts()
                 saveState()
@@ -1062,8 +1198,9 @@ class WatchdogEngine(
             "login" -> {
                 val pkg = command.getString("package")
                 val p = requireProfile(pkg)
-                val acc = accounts[pkg] ?: throw AgentException("${p.label} chưa gán tài khoản.")
-                if (acc.cookie.isEmpty()) throw AgentException("${p.label} chưa lưu cookie.")
+                val acc = effectiveAccountFor(p) ?: throw AgentException("${p.label} chưa gán tài khoản.")
+                if (acc.cookie.isEmpty()) throw AgentException("${p.label} chưa lưu cookie trong kho hoặc SQLite.")
+                rememberAccountLocked(p, acc)
                 p.enabled = true
                 p.autoReopen = true
                 val msg = try {
@@ -1072,27 +1209,35 @@ class WatchdogEngine(
                     saveState()
                     throw AgentException(e.message ?: "Lỗi nạp cookie")
                 }
+                saveAccounts()
                 openProfile(pkg, forceStop = true, nowMs = nowMs)
                 "${p.label}: $msg Đã tắt và mở lại tab."
             }
             "login_all" -> {
+                val cfg = effectiveConfig()
                 val messages = mutableListOf<String>()
                 var failed = false
                 for (p in profiles.values.sortedBy { it.slot }) {
-                    val acc = accounts[p.packageName] ?: continue
+                    val acc = effectiveAccountFor(p) ?: continue
                     if (!p.enabled || acc.cookie.isEmpty()) continue
+                    rememberAccountLocked(p, acc)
                     try {
                         val msg = applyCookieForProfile(p, acc)
-                        enqueueLaunch(p.packageName, forceStop = false)
+                        enqueueLaunch(p.packageName, forceStop = true)
                         messages.add("${p.label}: $msg")
                     } catch (e: Exception) {
                         failed = true
                         messages.add("${p.label}: ${e.message ?: "Lỗi nạp cookie"}")
                     }
                 }
+                saveAccounts()
                 saveState()
-                if (messages.isEmpty()) throw AgentException("Chưa có cookie trên các bản đang bật. Nếu chỉ lưu mật khẩu hãy dùng Điền TK & MK đăng nhập.")
-                drainLaunchQueue(nowMs)
+                if (messages.isEmpty()) throw AgentException("Chưa có cookie đã sao lưu trên các bản đang bật. Bấm Lấy Cookie DB trước hoặc dùng Điền TK & MK.")
+                if (cfg.delayBetweenClonesSec > 0) {
+                    drainLaunchQueue(nowMs)
+                } else {
+                    while (drainLaunchQueue(nowMs)) {}
+                }
                 if (failed) throw AgentException(messages.joinToString("; "))
                 messages.joinToString("; ")
             }
@@ -1102,7 +1247,7 @@ class WatchdogEngine(
             }
             "fill_login_all" -> {
                 val targets = profiles.values.filter {
-                    val acc = accounts[it.packageName]
+                    val acc = effectiveAccountFor(it)
                     it.enabled && acc != null && acc.username.isNotEmpty() && acc.password.isNotEmpty()
                 }.sortedBy { it.slot }
                 if (targets.isEmpty()) {
@@ -1124,6 +1269,7 @@ class WatchdogEngine(
                 messages.joinToString("; ")
             }
             "status" -> {
+                val deepCheck = command.optBoolean("force", false)
                 val accOk = try {
                     android.ensureAccessibilityEnabled()
                 } catch (_: Exception) {
@@ -1133,7 +1279,22 @@ class WatchdogEngine(
                     android.refreshDiagnostics(profiles.keys)
                 } catch (_: Exception) {
                 }
-                if (accOk) {
+                var loggedInCount = 0
+                var loggedOutCount = 0
+                for (p in profiles.values.sortedBy { it.slot }) {
+                    when (syncProfileFromCookieDb(p, verifyRemote = deepCheck, extractIntoVault = true)) {
+                        "valid", "logged_in" -> loggedInCount++
+                        "logged_out", "invalid" -> loggedOutCount++
+                    }
+                }
+                if (loggedInCount + loggedOutCount > 0) {
+                    saveAccounts()
+                    saveState()
+                }
+                if (deepCheck) {
+                    val readyBackup = profiles.values.count { (effectiveAccountFor(it)?.cookie?.isNotEmpty()) == true }
+                    "Đã kiểm tra SQLite ${profiles.size} bản: $loggedInCount đã đăng nhập (đã sao lưu cookie), $loggedOutCount chưa đăng nhập · Kho dự phòng có $readyBackup/${profiles.size} cookie."
+                } else if (accOk) {
                     "Đã bật Accessibility (Root) và cập nhật trạng thái."
                 } else {
                     "Đã cập nhật trạng thái (Accessibility đang chờ hệ thống kết nối)."
@@ -1154,7 +1315,7 @@ class WatchdogEngine(
             val res = cookieWriter(acc)
             p.cookieStatus = res.cookieStatus
             p.sqliteStatus = "written"
-            p.loginStatus = "unverified_ingame"
+            p.loginStatus = if (res.cookieStatus == "valid") "logged_in" else "unverified_ingame"
             p.loginMessage = res.message
             p.error = null
             res.message
@@ -1169,10 +1330,11 @@ class WatchdogEngine(
 
     private fun runFillLogin(pkg: String, nowMs: Long): String {
         val p = requireProfile(pkg)
-        val acc = accounts[pkg] ?: throw AgentException("${p.label} chưa gán tài khoản.")
+        val acc = effectiveAccountFor(p) ?: throw AgentException("${p.label} chưa gán tài khoản.")
         if (acc.username.isEmpty() || acc.password.isEmpty()) {
             throw AgentException("${p.label} chưa có đủ tài khoản & mật khẩu.")
         }
+        rememberAccountLocked(p, acc)
         if (!android.running(pkg)) {
             openProfile(pkg, forceStop = false, nowMs = nowMs)
             Thread.sleep(3500)
@@ -1468,9 +1630,18 @@ class WatchdogEngine(
         if (fastState == "auth_required" || uiState == "auth_required") {
             h.authPaused = true
             h.healthySinceMs = null
-            p.loginStatus = "manual_verification_required"
+            val pkgUiLower = snap.accessibilityMap?.get(pkg).orEmpty().joinToString(" | ").lowercase()
+            val isChallenge = fastState == "auth_required" || listOf(
+                "arkose", "captcha", "verify you are human", "two-step", "2-step",
+                "verification", "authenticator", "xác minh",
+            ).any { it in pkgUiLower }
+            p.loginStatus = if (isChallenge) "manual_verification_required" else "logged_out"
             p.healthState = "auth_required"
-            p.healthMessage = "Phát hiện màn hình đăng nhập hoặc CAPTCHA — tạm dừng tự rejoin để bạn xác minh thủ công."
+            p.healthMessage = if (isChallenge) {
+                "Phát hiện CAPTCHA hoặc xác minh 2 bước — tạm dừng tự rejoin để bạn xác minh thủ công."
+            } else {
+                "Phát hiện màn hình Đăng nhập — hãy bấm Nạp CK & Mở để đăng nhập lại."
+            }
             return
         }
 
@@ -1790,18 +1961,35 @@ class WatchdogEngine(
         val devInfo = android.deviceInfo()
         val freeform = android.freeformSupported()
         val accEnabled = android.isAccessibilityEnabled()
+        val cookieDbPresence = try { android.quickCookieDbPresence(pkgs) } catch (_: Exception) { emptyMap() }
+        val accTexts = if (alivePkgs.isNotEmpty() && accEnabled) android.accessibilityTexts() else null
         val diag = if (includeDiag) android.collectDiagnostics(pkgs) else null
-        return TelemetryInputs(tasks, rssMap, runningMap, inGameOnlineMap, memInfo, devInfo, freeform, accEnabled, diag)
+        return TelemetryInputs(tasks, rssMap, runningMap, inGameOnlineMap, memInfo, devInfo, freeform, accEnabled, diag, cookieDbPresence, accTexts)
     }
 
     fun buildTelemetryFromInputs(inputs: TelemetryInputs, includeDiag: Boolean = false): JSONObject {
         val profJson = JSONObject()
         for ((pkg, p) in profiles) {
             val isRunning = inputs.runningMap[pkg] == true
-            val acc = accounts[pkg]
+            val inGameOnline = isRunning && (inputs.inGameOnlineMap[pkg] == true)
+            if (inputs.cookieDbPresence[pkg] == false) {
+                p.sqliteStatus = "none"
+                p.loginStatus = "logged_out"
+            } else if (inGameOnline) {
+                p.loginStatus = "logged_in"
+            } else if (isRunning && inputs.accTexts != null) {
+                val pkgTexts = inputs.accTexts[pkg].orEmpty()
+                val ui = AndroidInspector.inspectUiTexts(pkgTexts, inputs.accTexts["android"].orEmpty())
+                if (ui == "auth_required") {
+                    val lower = pkgTexts.joinToString(" | ").lowercase()
+                    val isChallenge = listOf("arkose", "captcha", "verify you are human", "two-step", "2-step", "verification", "xác minh").any { it in lower }
+                    p.loginStatus = if (isChallenge) "manual_verification_required" else "logged_out"
+                }
+            }
+            val acc = effectiveAccountFor(p)
             val item = p.toStateJson().apply {
                 put("running", isRunning)
-                put("inGameOnline", isRunning && (inputs.inGameOnlineMap[pkg] == true))
+                put("inGameOnline", inGameOnline)
                 put("hasAccount", acc != null)
                 put("hasPassword", acc?.password?.isNotEmpty() == true)
                 put("hasCookie", acc?.cookie?.isNotEmpty() == true)

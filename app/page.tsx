@@ -1048,6 +1048,22 @@ export default function Dashboard() {
                           )}
                           <button
                             className="secondary compact"
+                            disabled={blocked || !profiles.length}
+                            onClick={() => issue({ action: "status", force: true })}
+                            title="Đọc kho SQLite của từng bản clone để kiểm tra đã đăng nhập hay chưa và sao lưu cookie còn sống vào kho"
+                          >
+                            <RefreshCw size={14} /> Lấy Cookie DB &amp; Kiểm tra ĐN
+                          </button>
+                          <button
+                            className="primary compact"
+                            disabled={blocked || !profiles.some(p => p.hasCookie ?? p.hasAccount)}
+                            onClick={() => issue({ action: "login_all" })}
+                            title="Nạp lại cookie từ kho/SQLite sao lưu vào các bản clone (tự mở tạo kho nếu bản mới cài) và đăng nhập lại"
+                          >
+                            <ShieldCheck size={14} /> Nạp lại Cookie &amp; Mở tất cả
+                          </button>
+                          <button
+                            className="secondary compact"
                             disabled={blocked || !profiles.length || !current.telemetry?.publicKey}
                             onClick={() => {
                               setBatchInput("");
@@ -1077,14 +1093,26 @@ export default function Dashboard() {
                                 </span>
 
                                 <div className="status-badges">
-                                  {profile.cookieStatus === "valid" ? (
-                                    <span className="status-pill green">Cookie: Hợp lệ</span>
-                                  ) : profile.cookieStatus === "invalid" ? (
-                                    <span className="status-pill red">Cookie: Lỗi/Hết hạn</span>
-                                  ) : (profile.hasCookie ?? profile.hasAccount) ? (
-                                    <span className="status-pill blue">Cookie: Đã lưu trên máy</span>
+                                  {profile.loginStatus === "logged_in" || (profile.running && online && profile.inGameOnline === true) ? (
+                                    <span className="status-pill green">Đã đăng nhập</span>
+                                  ) : profile.loginStatus === "logged_out" ? (
+                                    <span className="status-pill red">Chưa đăng nhập</span>
+                                  ) : profile.loginStatus === "manual_verification_required" ? (
+                                    <span className="status-pill yellow">Cần xác minh / CAPTCHA</span>
+                                  ) : profile.loginStatus === "unverified_ingame" ? (
+                                    <span className="status-pill blue">Đã nạp CK (chờ mở kiểm tra)</span>
                                   ) : (
-                                    <span className="status-pill gray">Cookie: Chưa có</span>
+                                    <span className="status-pill gray">Chưa kiểm tra ĐN</span>
+                                  )}
+
+                                  {profile.cookieStatus === "valid" ? (
+                                    <span className="status-pill green">Kho Cookie: Hợp lệ</span>
+                                  ) : profile.cookieStatus === "invalid" ? (
+                                    <span className="status-pill red">Kho Cookie: Hết hạn</span>
+                                  ) : (profile.hasCookie ?? profile.hasAccount) ? (
+                                    <span className="status-pill blue">Kho Cookie: Đã lưu trên máy</span>
+                                  ) : (
+                                    <span className="status-pill gray">Kho Cookie: Chưa có</span>
                                   )}
 
                                   {profile.hasPassword && (
@@ -1092,9 +1120,11 @@ export default function Dashboard() {
                                   )}
 
                                   {profile.sqliteStatus === "written" ? (
-                                    <span className="status-pill green">SQLite: Đã nạp</span>
+                                    <span className="status-pill green">SQLite DB: Có cookie</span>
+                                  ) : profile.sqliteStatus === "none" ? (
+                                    <span className="status-pill red">SQLite DB: Trống</span>
                                   ) : profile.sqliteStatus === "failed" ? (
-                                    <span className="status-pill red">SQLite: Lỗi ghi</span>
+                                    <span className="status-pill red">SQLite DB: Lỗi ghi</span>
                                   ) : null}
 
                                   <span className={`status-pill ${profile.running && online ? "green" : "gray"}`}>

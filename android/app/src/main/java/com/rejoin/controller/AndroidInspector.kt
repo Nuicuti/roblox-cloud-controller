@@ -459,7 +459,7 @@ object AndroidInspector {
         )
         if (authMarkers.any { it in joined }) return "auth_required"
         val hasLogin = listOf("log in", "đăng nhập").any { it in joined }
-        val hasLoginForm = listOf("sign up", "đăng ký", "forgot password", "quên mật khẩu", "username/email/phone", "mật khẩu").any { it in joined }
+        val hasLoginForm = listOf("sign up", "tạo tài khoản", "đăng ký", "forgot password", "quên mật khẩu", "username/email/phone", "tên người dùng", "mật khẩu").any { it in joined }
         if (hasLogin && hasLoginForm) return "auth_required"
 
         val disconnectMarkers = listOf(
@@ -937,6 +937,9 @@ interface AndroidDevice {
     fun accessibilityTexts(): Map<String, List<String>>?
     fun isAccessibilityEnabled(): Boolean = false
     fun ensureAccessibilityEnabled(): Boolean = isAccessibilityEnabled()
+    fun probeCookieDb(pkg: String, verifyRemote: Boolean = false): CookieInstaller.SqliteCookieProbe =
+        CookieInstaller.SqliteCookieProbe(supported = false)
+    fun quickCookieDbPresence(pkgs: Collection<String>): Map<String, Boolean> = emptyMap()
     fun memoryInfo(): SystemMemInfo? = null
     fun processRssMb(pkgs: Collection<String>): Map<String, Int> = emptyMap()
     fun clearPackageCache(pkg: String) {}
@@ -1016,6 +1019,12 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         }
         return RejoinAccessibilityService.isConnected()
     }
+
+    override fun probeCookieDb(pkg: String, verifyRemote: Boolean): CookieInstaller.SqliteCookieProbe =
+        CookieInstaller.readCookieFromSqlite(context, pkg, verifyRemote = verifyRemote)
+
+    override fun quickCookieDbPresence(pkgs: Collection<String>): Map<String, Boolean> =
+        CookieInstaller.quickCookieDbPresence(pkgs)
 
     override fun memoryInfo(): SystemMemInfo? {
         var totalHint = 0
