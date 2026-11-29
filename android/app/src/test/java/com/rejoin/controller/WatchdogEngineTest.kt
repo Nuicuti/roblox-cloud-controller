@@ -981,12 +981,42 @@ class WatchdogEngineTest {
         assertEquals(listOf("premium.nokaA" to false, "premium.nokaB" to false), resized)
     }
 
+    private fun sealTestAccounts(crypto: CryptoStore, rows: List<Map<String, String>>): JSONObject {
+        val jwk = crypto.publicJwk()
+        val n = BigInteger(1, Base64.getUrlDecoder().decode(jwk.getString("n")))
+        val e = BigInteger(1, Base64.getUrlDecoder().decode(jwk.getString("e")))
+        val pubKey = KeyFactory.getInstance("RSA").generatePublic(RSAPublicKeySpec(n, e))
+        val aesKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val payload = JSONArray().apply {
+            for (row in rows) {
+                put(
+                    JSONObject()
+                        .put("package", row["package"] ?: "")
+                        .put("username", row["username"] ?: "")
+                        .put("password", row["password"] ?: "")
+                        .put("cookie", row["cookie"] ?: ""),
+                )
+            }
+        }.toString().toByteArray()
+        val aesCipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, aesKey, GCMParameterSpec(128, iv))
+        }
+        val wrapped = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").apply {
+            init(Cipher.ENCRYPT_MODE, pubKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+        }.doFinal(aesKey.encoded)
+        return JSONObject()
+            .put("key", Base64.getEncoder().encodeToString(wrapped))
+            .put("iv", Base64.getEncoder().encodeToString(iv))
+            .put("data", Base64.getEncoder().encodeToString(aesCipher.doFinal(payload)))
+    }
+
     @Test
     fun `share link VIP resolves with clone cookies, launches lobby clones, and switches online clones when target changes`() {
         val dir = tempFolder.newFolder("share-vip-resolve")
         val crypto = CryptoStore(dir)
-        val sealed = sealAccountsWithPublicKey(
-            crypto.publicKeyBase64(),
+        val sealed = sealTestAccounts(
+            crypto,
             listOf(
                 mapOf("package" to "premium.nokaA", "username" to "acc1", "password" to "", "cookie" to "cookie-A"),
                 mapOf("package" to "premium.nokaB", "username" to "acc2", "password" to "", "cookie" to "cookie-B"),
@@ -1042,7 +1072,7 @@ class WatchdogEngineTest {
         engine.execute(JSONObject().put("action", "set_accounts").put("sealed", sealed))
 
         // 1) Joining a Share VIP link switches online nokaA (different/unknown prior server) and joins warm nokaB using resolved linkCode.
-        val cfg1 = RejoinConfig(enabled = true, placeId = "", jobId = "share-2aa85796b6c08147bf2b4eb4e4d3970d", delayBetweenClonesSec = 0)
+        val cfg1 = RejoinConfig(enabled = true, placeId = "", jobId = "share-2aa85796b6c08147bf2b4eb4e4d3970d", delayAfterLaunchSec = 0, delayBetweenClonesSec = 0)
         engine.execute(JSONObject().put("action", "set_rejoin_config").put("config", cfg1.toJson()), nowMs = 1_000)
         val msg1 = engine.execute(JSONObject().put("action", "rejoin_all"), nowMs = 2_000)
         assertTrue(msg1.contains("đổi server 1"))
@@ -1067,9 +1097,9 @@ class WatchdogEngineTest {
         assertTrue(closed.isEmpty())
 
         // 3) Pasting a new Share VIP link switches both online clones into the new private server.
-        val cfg2 = RejoinConfig(enabled = true, placeId = "", jobId = "share-newworld123456", delayBetweenClonesSec = 0)
-        engine.execute(JSONObject().put("action", "set_rejoin_config").put("config", cfg2.toJson()), nowMs = 6_000)
-        val msg3 = engine.execute(JSONObject().put("action", "rejoin_all"), nowMs = 7_000)
+        val cfg2 = RejoinConfig(enabled = true, placeId = "", jobId = "share-newworld123456", delayAfterLaunchSec = 0, delayBetweenClonesSec = 0)
+        engine.execute(JSONObject().put("action", "set_rejoin_config").put("config", cfg2.toJson()), nowMs = 60_000)
+        val msg3 = engine.execute(JSONObject().put("action", "rejoin_all"), nowMs = 61_000)
         assertTrue(msg3.contains("đổi server 2"))
         assertEquals(2, resolverCalls)
         assertEquals(listOf("premium.nokaA", "premium.nokaB"), closed)

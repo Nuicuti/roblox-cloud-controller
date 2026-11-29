@@ -62,7 +62,9 @@ class WatchdogEngine(
     private val selfUpdater: (() -> Pair<String, (() -> Unit)?>)? = null,
     private val loginFiller: ((AccountRecord) -> FillLoginResult)? = null,
     private val shouldYieldForCommand: () -> Boolean = { false },
-    private val shareResolver: (String, List<String>) -> ResolvedShareTarget? = ShareLinkResolver::resolve,
+    private val shareResolver: (String, List<String>) -> ResolvedShareTarget? = { code, cookies ->
+        ShareLinkResolver.resolve(code, cookies)
+    },
 ) {
     companion object {
         private val FAST_ACK_ACTIONS = setOf(
