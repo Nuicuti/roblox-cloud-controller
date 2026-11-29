@@ -1162,6 +1162,7 @@ class WatchdogEngineTest {
             override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
                 WindowChecks(true, true, true, true)
             override fun displaySize() = 1280 to 720
+            override fun freeformSupported() = true
             override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {}
             override fun close(pkg: String) {}
             override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String) = 1
