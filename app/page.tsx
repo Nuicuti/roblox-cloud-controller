@@ -24,7 +24,6 @@ import {
   Link2,
   LoaderCircle,
   LogOut,
-  Maximize2,
   Minimize2,
   Monitor,
   Pencil,
@@ -1208,22 +1207,6 @@ export default function Dashboard() {
                                   }
                                 >
                                   Điền ĐN
-                                </button>
-                                <button
-                                  className="row-action"
-                                  disabled={blocked}
-                                  onClick={() => issue({ action: "fullscreen", package: profile.package })}
-                                  title="Bấm nút [□] trên thanh Noka để phóng to toàn màn hình (không tắt game)"
-                                >
-                                  <Maximize2 size={13} /> Toàn MH
-                                </button>
-                                <button
-                                  className="row-action"
-                                  disabled={blocked || !profile.running}
-                                  onClick={() => issue({ action: "minimize", package: profile.package })}
-                                  title="Bấm nút [—] trên thanh Noka để thu nhỏ riêng tab này (giữ game chạy)"
-                                >
-                                  <Minimize2 size={13} /> Thu nhỏ
                                 </button>
                                 <button
                                   className="row-action"
