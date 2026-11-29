@@ -821,9 +821,8 @@ object AndroidInspector {
         )
     }
 
-    fun parsePsRssMb(psText: String?, pkgs: Collection<String>): Map<String, Int> {
-        if (psText.isNullOrEmpty() || pkgs.isEmpty()) return emptyMap()
-        val targetSet = pkgs.toSet()
+    private fun aggregatePsRssKb(psText: String?, normalizeName: (String) -> String): Map<String, Long> {
+        if (psText.isNullOrEmpty()) return emptyMap()
         val totalsKb = mutableMapOf<String, Long>()
         val ws = Regex("""\s+""")
         for (rawLine in psText.lineSequence()) {
@@ -831,16 +830,36 @@ object AndroidInspector {
             if (line.isEmpty()) continue
             val cols = line.split(ws)
             if (cols.size < 2 || cols[0].equals("USER", true) || cols[0].equals("RSS", true)) continue
-            val pkg = cols.last().substringBefore(':')
-            if (pkg !in targetSet) continue
+            val name = normalizeName(cols.last())
+            if (name.isEmpty()) continue
             val rssKb = when {
                 cols.size == 2 -> cols[0].toLongOrNull()
                 cols.size >= 8 -> cols[4].toLongOrNull()
                 else -> null
             } ?: continue
-            if (rssKb > 0) totalsKb[pkg] = (totalsKb[pkg] ?: 0L) + rssKb
+            if (rssKb > 0) totalsKb[name] = (totalsKb[name] ?: 0L) + rssKb
         }
-        return totalsKb.mapValues { (_, kb) -> (kb / 1024L).toInt() }
+        return totalsKb
+    }
+
+    fun parsePsRssMb(psText: String?, pkgs: Collection<String>): Map<String, Int> {
+        if (pkgs.isEmpty()) return emptyMap()
+        val targetSet = pkgs.toSet()
+        return aggregatePsRssKb(psText) { raw ->
+            val pkg = raw.substringBefore(':')
+            if (pkg in targetSet) pkg else ""
+        }.mapValues { (_, kb) -> (kb / 1024L).toInt() }
+    }
+
+    fun parseTopProcessesMb(psText: String?, limit: Int = 5): List<Pair<String, Int>> {
+        if (limit <= 0) return emptyList()
+        return aggregatePsRssKb(psText) { raw ->
+            raw.substringAfterLast('/').substringBefore(':')
+        }.entries
+            .map { it.key to (it.value / 1024L).toInt() }
+            .filter { it.second > 0 }
+            .sortedByDescending { it.second }
+            .take(limit)
     }
 }
 
@@ -1029,23 +1048,39 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
 
     override fun trimMemoryAndClearCache(pkgs: Collection<String>): String {
         val beforeUsed = memoryInfo()?.usedMb
-        var trimmed = 0
-        for (pkg in pkgs) {
-            if (!ConfigLimits.isAllowedPackage(pkg)) continue
-            if (running(pkg)) {
-                RootShell.run(listOf("/system/bin/am", "send-trim-memory", "--user", "0", pkg, "RUNNING_LOW"), check = false, timeoutSec = 3)
-                trimmed++
-            }
+        val runningMap = try {
+            runningStates(pkgs)
+        } catch (_: Exception) {
+            pkgs.associateWith { running(it) }
         }
+        val alive = pkgs.filter { ConfigLimits.isAllowedPackage(it) && runningMap[it] == true }
+        val cmds = mutableListOf<String>()
+        for (pkg in alive) {
+            cmds.add("/system/bin/am send-trim-memory --user 0 ${RootShell.quote(pkg)} RUNNING_LOW >/dev/null 2>&1 || true")
+        }
+        cmds.add("/system/bin/am kill-all >/dev/null 2>&1 || true")
+        cmds.add("/system/bin/pm trim-caches 1G >/dev/null 2>&1 || true")
+        RootShell.runRaw(cmds.joinToString("; "), check = false, timeoutSec = 8)
         Thread.sleep(350)
         val afterUsed = memoryInfo()?.usedMb
+        val psOut = RootShell.runRaw(
+            "(/system/bin/ps -A -o RSS,NAME 2>/dev/null || /system/bin/ps -A)",
+            check = false,
+            timeoutSec = 4,
+        ).output
+        val top = AndroidInspector.parseTopProcessesMb(psOut, limit = 5)
         val diffNote = if (beforeUsed != null && afterUsed != null) {
             val saved = (beforeUsed - afterUsed).coerceAtLeast(0)
             " (RAM máy: $beforeUsed -> $afterUsed MB, giảm ~$saved MB)"
         } else {
             ""
         }
-        return "Đã gửi trim-memory tới $trimmed tab đang chạy (giữ nguyên game, cache & cookie)$diffNote."
+        val topNote = if (top.isNotEmpty()) {
+            " | Top RAM: " + top.joinToString(", ") { (name, mb) -> "$name ${mb}MB" }
+        } else {
+            ""
+        }
+        return "Đã gửi trim-memory tới ${alive.size} tab + dọn app nền rác (giữ nguyên game & cookie)$diffNote$topNote."
     }
 
     override fun applyClientSettings(pkgs: Collection<String>, fpsCap: Int, lowGraphics: Boolean): String {

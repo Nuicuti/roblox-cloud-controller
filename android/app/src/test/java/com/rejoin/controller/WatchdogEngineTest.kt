@@ -1129,6 +1129,18 @@ class WatchdogEngineTest {
         val memJson = SystemMemInfo(totalMb = 7190, availMb = 6650, usedMb = 540, appRamMb = 38).toJson()
         assertEquals(38, memJson.getInt("appRamMb"))
 
+        val topPsSample = """
+            RSS   NAME
+            245760 system_server
+            102400 com.google.android.gms
+            81920  com.google.android.gms:persistent
+            61440  /vendor/bin/surfaceflinger
+            38912  com.rejoin.controller
+            512    tiny_daemon
+        """.trimIndent()
+        val topList = AndroidInspector.parseTopProcessesMb(topPsSample, limit = 3)
+        assertEquals(listOf("system_server" to 240, "com.google.android.gms" to 180, "surfaceflinger" to 60), topList)
+
         // 3) Idle telemetry avoids heavy tasks/ps/udp IPC when no clone is running, and scopes ps to alive clones only.
         val dir = tempFolder.newFolder("idle-telemetry")
         val crypto = CryptoStore(dir)
