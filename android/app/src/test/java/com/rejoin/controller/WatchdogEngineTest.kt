@@ -1314,5 +1314,20 @@ class WatchdogEngineTest {
         assertEquals(listOf("arx.nokaA" to "_|WARNING:cookie_from_db_1"), injected)
         assertEquals(listOf("arx.nokaA"), opened)
         assertEquals("logged_in", engine.profiles["arx.nokaA"]?.loginStatus)
+
+        // 5) SqliteColumnSpec auto-fills any unfamiliar NOT NULL WebView columns cleanly.
+        val defaults = CookieInstaller.missingRequiredDefaults(
+            existingKeys = setOf("value", "host_key"),
+            specs = listOf(
+                CookieInstaller.SqliteColumnSpec("value", "TEXT", notNull = true, hasDefault = false),
+                CookieInstaller.SqliteColumnSpec("source_type", "INTEGER", notNull = true, hasDefault = false),
+                CookieInstaller.SqliteColumnSpec("extra_tag", "TEXT", notNull = true, hasDefault = false),
+                CookieInstaller.SqliteColumnSpec("optional_col", "TEXT", notNull = false, hasDefault = false),
+            ),
+        )
+        assertEquals(0, defaults["source_type"])
+        assertEquals("", defaults["extra_tag"])
+        assertFalse(defaults.containsKey("value"))
+        assertFalse(defaults.containsKey("optional_col"))
     }
 }

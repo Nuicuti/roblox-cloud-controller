@@ -19,17 +19,87 @@ object CookieInstaller {
         val username: String = "",
     )
 
+    data class SqliteColumnSpec(
+        val name: String,
+        val type: String,
+        val notNull: Boolean,
+        val hasDefault: Boolean,
+    )
+
+    internal fun missingRequiredDefaults(
+        existingKeys: Set<String>,
+        specs: List<SqliteColumnSpec>,
+    ): Map<String, Any> {
+        val out = linkedMapOf<String, Any>()
+        for (spec in specs) {
+            if (spec.name in existingKeys || !spec.notNull || spec.hasDefault) continue
+            val t = spec.type.uppercase()
+            out[spec.name] = when {
+                "INT" in t -> 0
+                "BLOB" in t -> ByteArray(0)
+                "REAL" in t || "FLOAT" in t || "DOUB" in t -> 0.0
+                else -> ""
+            }
+        }
+        return out
+    }
+
+    internal fun ensureDefaultValuesForColumns(values: ContentValues, specs: List<SqliteColumnSpec>) {
+        val defaults = missingRequiredDefaults(values.keySet(), specs)
+        for ((name, v) in defaults) {
+            when (v) {
+                is Int -> values.put(name, v)
+                is ByteArray -> values.put(name, v)
+                is Double -> values.put(name, v)
+                else -> values.put(name, v.toString())
+            }
+        }
+    }
+
+    internal fun ensureFallbackChromiumSchema(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+        db.execSQL("INSERT OR IGNORE INTO meta(key, value) VALUES('version', '10')")
+        db.execSQL("INSERT OR IGNORE INTO meta(key, value) VALUES('last_compatible_version', '10')")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS cookies(
+                creation_utc INTEGER NOT NULL,
+                host_key TEXT NOT NULL,
+                top_frame_site_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                encrypted_value BLOB NOT NULL,
+                path TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL,
+                last_access_utc INTEGER NOT NULL,
+                has_expires INTEGER NOT NULL,
+                is_persistent INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                samesite INTEGER NOT NULL,
+                source_scheme INTEGER NOT NULL,
+                source_port INTEGER NOT NULL,
+                is_same_party INTEGER NOT NULL,
+                last_update_utc INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS domain ON cookies(host_key, top_frame_site_key, name, path)")
+    }
+
     private fun candidatePaths(pkg: String): List<String> = listOf(
         "/data/data/$pkg/app_webview/Default/Cookies",
         "/data/data/$pkg/app_webview/Cookies",
         "/data/user/0/$pkg/app_webview/Default/Cookies",
     )
 
-    fun findCookieDbPath(pkg: String): String? {
+    fun findCookieDbPath(pkg: String, requireNonEmpty: Boolean = false): String? {
         if (!ConfigLimits.isAllowedPackage(pkg)) return null
+        val flag = if (requireNonEmpty) "-s" else "-f"
         val cmd = candidatePaths(pkg).joinToString("\n") { path ->
             val q = RootShell.quote(path)
-            "[ -f $q ] && { echo $q; exit 0; }"
+            "[ $flag $q ] && { echo $q; exit 0; }"
         }
         val out = RootShell.runRaw(cmd, check = false, timeoutSec = 5).output.trim()
         return out.lines().firstOrNull { it.trim().startsWith("/") }?.trim()
@@ -84,8 +154,21 @@ object CookieInstaller {
         }
     }
 
-    private fun ensureCookieDbPath(pkg: String): String {
-        findCookieDbPath(pkg)?.let { return it }
+    private fun resolvePkgUidGid(context: Context, pkg: String, remotePath: String): String {
+        for (probeTarget in listOf(remotePath, "/data/data/$pkg", "/data/user/0/$pkg")) {
+            val out = RootShell.run(listOf("/system/bin/stat", "-c", "%u:%g", probeTarget), check = false, timeoutSec = 4).output.trim()
+            if (Regex("""^\d+:\d+$""").matches(out)) return out
+        }
+        return try {
+            val uid = context.packageManager.getApplicationInfo(pkg, 0).uid
+            "$uid:$uid"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun ensureCookieDbPath(pkg: String, uidGid: String): String {
+        findCookieDbPath(pkg, requireNonEmpty = true)?.let { return it }
         val qPkg = RootShell.quote(pkg)
         RootShell.runRaw(
             "/system/bin/am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $qPkg >/dev/null 2>&1 || /system/bin/monkey -p $qPkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true",
@@ -95,14 +178,30 @@ object CookieInstaller {
         val deadline = System.currentTimeMillis() + 12_000L
         while (System.currentTimeMillis() < deadline) {
             Thread.sleep(500)
-            val created = findCookieDbPath(pkg)
+            val created = findCookieDbPath(pkg, requireNonEmpty = true)
             if (created != null) {
+                Thread.sleep(900)
                 RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 5)
                 Thread.sleep(400)
                 return created
             }
         }
-        throw AgentException("Ứng dụng ($pkg) chưa tạo kho cookie WebView sau khi khởi động thử.")
+        RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 5)
+        Thread.sleep(300)
+        findCookieDbPath(pkg, requireNonEmpty = false)?.let { return it }
+
+        // Last resort on freshly-installed clones: create WebView Default directory so SQLite schema can be initialized directly.
+        val defaultPath = "/data/data/$pkg/app_webview/Default/Cookies"
+        val parentDir = "/data/data/$pkg/app_webview/Default"
+        val qParent = RootShell.quote(parentDir)
+        val qAppWeb = RootShell.quote("/data/data/$pkg/app_webview")
+        val ownCmd = if (uidGid.isNotEmpty()) {
+            "chown ${RootShell.quote(uidGid)} $qAppWeb $qParent 2>/dev/null || true"
+        } else {
+            "true"
+        }
+        RootShell.runRaw("mkdir -p $qParent && chmod 771 $qAppWeb $qParent && $ownCmd", check = false, timeoutSec = 5)
+        return defaultPath
     }
 
     fun readCookieFromSqlite(context: Context, pkg: String, verifyRemote: Boolean = false): SqliteCookieProbe {
@@ -181,32 +280,54 @@ object CookieInstaller {
         if (!ConfigLimits.isAllowedPackage(pkg)) throw AgentException("Package không hợp lệ.")
         RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false)
 
-        val remotePath = ensureCookieDbPath(pkg)
-
-        val uidGid = RootShell.run(listOf("/system/bin/stat", "-c", "%u:%g", remotePath)).output.trim()
+        val uidHint = resolvePkgUidGid(context, pkg, "/data/data/$pkg")
+        val remotePath = ensureCookieDbPath(pkg, uidHint)
+        val uidGid = resolvePkgUidGid(context, pkg, remotePath)
         val myUid = Process.myUid()
         val workDir = File(context.cacheDir, "ck_${pkg.replace('.', '_')}")
+        if (workDir.exists()) workDir.deleteRecursively()
         workDir.mkdirs()
         val localDb = File(workDir, "Cookies")
         val localBackup = File(workDir, "Cookies.noka-backup")
 
         try {
-            RootShell.runRaw(
-                "cp ${RootShell.quote(remotePath)} ${RootShell.quote(localDb.absolutePath)} && " +
-                    "(cp ${RootShell.quote("$remotePath-wal")} ${RootShell.quote("${localDb.absolutePath}-wal")} 2>/dev/null || true) && " +
-                    "(cp ${RootShell.quote("$remotePath-shm")} ${RootShell.quote("${localDb.absolutePath}-shm")} 2>/dev/null || true) && " +
-                    "chown $myUid:$myUid ${RootShell.quote(workDir.absolutePath)}/* && chmod 600 ${RootShell.quote(workDir.absolutePath)}/*",
-            )
-            localDb.copyTo(localBackup, overwrite = true)
+            val remoteExists = RootShell.runRaw("[ -s ${RootShell.quote(remotePath)} ]", check = false, timeoutSec = 4).exitCode == 0
+            if (remoteExists) {
+                RootShell.runRaw(
+                    "(/system/bin/cp -f ${RootShell.quote(remotePath)} ${RootShell.quote(localDb.absolutePath)} || cp -f ${RootShell.quote(remotePath)} ${RootShell.quote(localDb.absolutePath)}) && " +
+                        "(cp -f ${RootShell.quote("$remotePath-wal")} ${RootShell.quote("${localDb.absolutePath}-wal")} 2>/dev/null || true) && " +
+                        "(cp -f ${RootShell.quote("$remotePath-shm")} ${RootShell.quote("${localDb.absolutePath}-shm")} 2>/dev/null || true) && " +
+                        "chown -R $myUid:$myUid ${RootShell.quote(workDir.absolutePath)} && chmod -R 600 ${RootShell.quote(workDir.absolutePath)} && chmod 700 ${RootShell.quote(workDir.absolutePath)}",
+                )
+                localDb.copyTo(localBackup, overwrite = true)
+            }
 
-            val db = SQLiteDatabase.openDatabase(localDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+            val db = SQLiteDatabase.openOrCreateDatabase(localDb.absolutePath, null)
             db.use {
-                val cols = mutableSetOf<String>()
-                it.rawQuery("PRAGMA table_info(cookies)", null).use { cursor ->
-                    while (cursor.moveToNext()) cols.add(cursor.getString(1))
+                val colSpecs = mutableListOf<SqliteColumnSpec>()
+                fun readColumnSpecs() {
+                    colSpecs.clear()
+                    it.rawQuery("PRAGMA table_info(cookies)", null).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            colSpecs.add(
+                                SqliteColumnSpec(
+                                    name = cursor.getString(1).orEmpty(),
+                                    type = cursor.getString(2).orEmpty(),
+                                    notNull = cursor.getInt(3) != 0,
+                                    hasDefault = !cursor.isNull(4),
+                                ),
+                            )
+                        }
+                    }
                 }
-                if (cols.isEmpty()) throw AgentException("Định dạng kho cookie WebView chưa được hỗ trợ.")
+                readColumnSpecs()
+                if (colSpecs.isEmpty()) {
+                    ensureFallbackChromiumSchema(it)
+                    readColumnSpecs()
+                }
+                if (colSpecs.isEmpty()) throw AgentException("Không khởi tạo được bảng cookies trong SQLite.")
 
+                val cols = colSpecs.map { s -> s.name }.toSet()
                 val nowUs = System.currentTimeMillis() * 1000L + 11644473600000000L
                 val values = ContentValues().apply {
                     fun putIf(col: String, action: () -> Unit) {
@@ -232,7 +353,9 @@ object CookieInstaller {
                     putIf("is_same_party") { put("is_same_party", 0) }
                     putIf("last_update_utc") { put("last_update_utc", nowUs) }
                     putIf("has_cross_site_ancestor") { put("has_cross_site_ancestor", 0) }
+                    putIf("source_type") { put("source_type", 0) }
                 }
+                ensureDefaultValuesForColumns(values, colSpecs)
 
                 it.beginTransaction()
                 try {
@@ -252,12 +375,23 @@ object CookieInstaller {
             }
 
             val remoteBackup = "$remotePath.noka-backup"
+            val chownPart = if (uidGid.isNotEmpty()) {
+                "chown ${RootShell.quote(uidGid)} ${RootShell.quote(remotePath)} && "
+            } else {
+                ""
+            }
+            val backupPart = if (localBackup.exists()) {
+                "(cp -f ${RootShell.quote(localBackup.absolutePath)} ${RootShell.quote(remoteBackup)} 2>/dev/null && chmod 600 ${RootShell.quote(remoteBackup)} 2>/dev/null || true) && "
+            } else {
+                ""
+            }
             RootShell.runRaw(
-                "cp ${RootShell.quote(localBackup.absolutePath)} ${RootShell.quote(remoteBackup)} && " +
-                    "cp ${RootShell.quote(localDb.absolutePath)} ${RootShell.quote(remotePath)} && " +
+                backupPart +
+                    "(/system/bin/cp -f ${RootShell.quote(localDb.absolutePath)} ${RootShell.quote(remotePath)} || cp -f ${RootShell.quote(localDb.absolutePath)} ${RootShell.quote(remotePath)}) && " +
                     "rm -f ${RootShell.quote("$remotePath-wal")} ${RootShell.quote("$remotePath-shm")} ${RootShell.quote("$remotePath-journal")} && " +
                     "(rm -f /data/data/$pkg/shared_prefs/RBX_LOGIN* 2>/dev/null || true) && " +
-                    "chown ${RootShell.quote(uidGid)} ${RootShell.quote(remotePath)} && chmod 660 ${RootShell.quote(remotePath)} && chmod 600 ${RootShell.quote(remoteBackup)} && " +
+                    chownPart +
+                    "chmod 660 ${RootShell.quote(remotePath)} && " +
                     "(/system/bin/restorecon ${RootShell.quote(remotePath)} 2>/dev/null || true)",
             )
             return InstallResult(cookieStatus, "Đã nạp cookie vào SQLite ($actualUser).")

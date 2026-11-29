@@ -1321,8 +1321,12 @@ class WatchdogEngine(
             res.message
         } catch (e: Exception) {
             val msg = e.message ?: "Lỗi nạp cookie"
-            if ("401" in msg) p.cookieStatus = "invalid" else if ("SQLite" in msg || "cookie" in msg) p.sqliteStatus = "failed"
-            p.loginMessage = msg
+            if ("401" in msg) {
+                p.cookieStatus = "invalid"
+            } else {
+                p.sqliteStatus = "failed"
+            }
+            p.loginMessage = "Lỗi SQLite: $msg"
             p.error = msg
             throw e
         }

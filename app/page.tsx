@@ -1166,9 +1166,19 @@ export default function Dashboard() {
 
                                 {profile.error && <small style={{ color: "#f29494" }}>Lỗi: {profile.error}</small>}
                                 {profile.healthMessage && !profile.error && <small>{profile.healthMessage}</small>}
-                                {profile.loginMessage && !profile.error && !profile.healthMessage && (
-                                  <small>{profile.loginMessage}</small>
-                                )}
+                                {profile.loginMessage &&
+                                  !profile.error &&
+                                  (profile.sqliteStatus === "failed" ||
+                                    profile.loginStatus === "logged_out" ||
+                                    !profile.healthMessage) && (
+                                    <small
+                                      style={{
+                                        color: profile.sqliteStatus === "failed" ? "#f29494" : undefined,
+                                      }}
+                                    >
+                                      {profile.loginMessage}
+                                    </small>
+                                  )}
                               </div>
 
                               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, justifyContent: "flex-end" }}>
