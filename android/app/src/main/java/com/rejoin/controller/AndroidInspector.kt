@@ -851,6 +851,43 @@ object AndroidInspector {
         }.mapValues { (_, kb) -> (kb / 1024L).toInt() }
     }
 
+    val GMS_PACKAGES = listOf(
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.google.android.gsf",
+    )
+
+    fun buildTrimMemoryScript(
+        alivePkgs: Collection<String>,
+        disableGms: Boolean = false,
+        enableGms: Boolean = false,
+    ): String {
+        val cmds = mutableListOf<String>()
+        if (enableGms) {
+            for (gPkg in GMS_PACKAGES) {
+                val qG = RootShell.quote(gPkg)
+                cmds.add("(/system/bin/pm enable --user 0 $qG || /system/bin/pm enable $qG) >/dev/null 2>&1 || true")
+            }
+            return cmds.joinToString("; ")
+        }
+        if (disableGms) {
+            for (gPkg in GMS_PACKAGES) {
+                val qG = RootShell.quote(gPkg)
+                cmds.add("(/system/bin/pm disable-user --user 0 $qG || /system/bin/pm disable $qG) >/dev/null 2>&1 || true")
+                cmds.add("/system/bin/am force-stop --user 0 $qG >/dev/null 2>&1 || true")
+            }
+        }
+        for (pkg in alivePkgs) {
+            if (!ConfigLimits.isAllowedPackage(pkg)) continue
+            cmds.add("/system/bin/am send-trim-memory --user 0 ${RootShell.quote(pkg)} RUNNING_LOW >/dev/null 2>&1 || true")
+        }
+        cmds.add("/system/bin/am kill-all >/dev/null 2>&1 || true")
+        cmds.add("/system/bin/pm trim-caches 1G >/dev/null 2>&1 || true")
+        cmds.add("/system/bin/sync >/dev/null 2>&1 || sync >/dev/null 2>&1 || true")
+        cmds.add("if [ -w /proc/sys/vm/drop_caches ]; then (echo 3 > /proc/sys/vm/drop_caches 2>/dev/null && echo __REJOIN_DROP_OK__) || true; fi")
+        return cmds.joinToString("; ")
+    }
+
     fun parseTopProcessesMb(psText: String?, limit: Int = 5): List<Pair<String, Int>> {
         if (limit <= 0) return emptyList()
         return aggregatePsRssKb(psText) { raw ->
@@ -904,6 +941,8 @@ interface AndroidDevice {
     fun processRssMb(pkgs: Collection<String>): Map<String, Int> = emptyMap()
     fun clearPackageCache(pkg: String) {}
     fun trimMemoryAndClearCache(pkgs: Collection<String>): String = ""
+    fun deepTrimAndToggleGms(pkgs: Collection<String>, manageGms: Boolean = false, enableGms: Boolean = false): String =
+        trimMemoryAndClearCache(pkgs)
     fun applyClientSettings(pkgs: Collection<String>, fpsCap: Int, lowGraphics: Boolean): String = ""
     fun udpPeers(pkg: String): Set<UdpPeer>?
     fun allUdpPeers(pkgs: Collection<String>): Map<String, Set<UdpPeer>> {
@@ -1046,7 +1085,15 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         RootShell.runRaw(cmd, check = false, timeoutSec = 5)
     }
 
-    override fun trimMemoryAndClearCache(pkgs: Collection<String>): String {
+    override fun trimMemoryAndClearCache(pkgs: Collection<String>): String =
+        deepTrimAndToggleGms(pkgs, manageGms = false, enableGms = false)
+
+    override fun deepTrimAndToggleGms(pkgs: Collection<String>, manageGms: Boolean, enableGms: Boolean): String {
+        if (manageGms && enableGms) {
+            val enableScript = AndroidInspector.buildTrimMemoryScript(emptyList(), disableGms = false, enableGms = true)
+            RootShell.runRaw(enableScript, check = false, timeoutSec = 10)
+            return "Đã bật lại Google Play Services & CH Play (com.google.android.gms / Vending / GSF)."
+        }
         val beforeUsed = memoryInfo()?.usedMb
         val runningMap = try {
             runningStates(pkgs)
@@ -1054,14 +1101,11 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             pkgs.associateWith { running(it) }
         }
         val alive = pkgs.filter { ConfigLimits.isAllowedPackage(it) && runningMap[it] == true }
-        val cmds = mutableListOf<String>()
-        for (pkg in alive) {
-            cmds.add("/system/bin/am send-trim-memory --user 0 ${RootShell.quote(pkg)} RUNNING_LOW >/dev/null 2>&1 || true")
-        }
-        cmds.add("/system/bin/am kill-all >/dev/null 2>&1 || true")
-        cmds.add("/system/bin/pm trim-caches 1G >/dev/null 2>&1 || true")
-        RootShell.runRaw(cmds.joinToString("; "), check = false, timeoutSec = 8)
-        Thread.sleep(350)
+        val disableGms = manageGms && !enableGms
+        val script = AndroidInspector.buildTrimMemoryScript(alive, disableGms = disableGms, enableGms = false)
+        val res = RootShell.runRaw(script, check = false, timeoutSec = 12)
+        val droppedKernelCache = res.output.contains("__REJOIN_DROP_OK__")
+        Thread.sleep(if (disableGms) 550L else 350L)
         val afterUsed = memoryInfo()?.usedMb
         val psOut = RootShell.runRaw(
             "(/system/bin/ps -A -o RSS,NAME 2>/dev/null || /system/bin/ps -A)",
@@ -1080,7 +1124,9 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         } else {
             ""
         }
-        return "Đã gửi trim-memory tới ${alive.size} tab + dọn app nền rác (giữ nguyên game & cookie)$diffNote$topNote."
+        val gmsNote = if (disableGms) " + tắt hẳn Google Play Services" else ""
+        val kernelNote = if (droppedKernelCache) " + xả cache nhân Linux" else " (drop_caches bị kernel máy ảo hạn chế)"
+        return "Đã trim ${alive.size} tab$gmsNote + dọn app nền rác$kernelNote$diffNote$topNote."
     }
 
     override fun applyClientSettings(pkgs: Collection<String>, fpsCap: Int, lowGraphics: Boolean): String {

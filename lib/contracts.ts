@@ -59,7 +59,7 @@ export const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("minimize"), package: packageSchema }).strict(),
   z.object({ action: z.literal("minimize_all") }).strict(),
   z.object({ action: z.literal("retile") }).strict(),
-  z.object({ action: z.literal("trim_ram") }).strict(),
+  z.object({ action: z.literal("trim_ram"), force: z.boolean().optional(), enabled: z.boolean().optional() }).strict(),
   z.object({
     action: z.literal("optimize_ram"),
     fpsCap: z.number().int().min(0).max(120),

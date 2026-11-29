@@ -863,9 +863,18 @@ export default function Dashboard() {
                           className="secondary compact"
                           disabled={blocked || !profiles.length}
                           onClick={() => issue({ action: "trim_ram" })}
-                          title="Gửi trim-memory cho các tab đang chạy và dọn cache rác (giữ nguyên game & cookie)"
+                          title="Dọn app nền rác, xả cache nhân Linux (drop_caches) & trim tab đang chạy (giữ nguyên game & cookie)"
                         >
                           Dọn RAM ngay
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary compact"
+                          disabled={blocked}
+                          onClick={() => issue({ action: "trim_ram", force: true, enabled: false })}
+                          title="Tắt hẳn Google Play Services / CH Play (pm disable-user), dọn app nền & xả cache nhân Linux"
+                        >
+                          Tắt GMS + Xả sâu
                         </button>
                       </div>
                     </div>
@@ -935,6 +944,15 @@ export default function Dashboard() {
                         title="Xóa file ClientAppSettings ghi đè để Delta/Noka chạy lại đúng như gốc"
                       >
                         Khôi phục gốc Noka
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={blocked}
+                        onClick={() => issue({ action: "trim_ram", force: true, enabled: true })}
+                        title="Bật lại Google Play Services & CH Play nếu cần dùng dịch vụ Google"
+                      >
+                        Bật lại GMS
                       </button>
                       <label style={{ display: "flex", alignItems: "center", gap: 6, margin: 0, marginLeft: "auto" }}>
                         <span>Tự Rejoin tab khi RAM &gt;:</span>

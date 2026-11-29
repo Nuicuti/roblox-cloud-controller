@@ -1141,6 +1141,19 @@ class WatchdogEngineTest {
         val topList = AndroidInspector.parseTopProcessesMb(topPsSample, limit = 3)
         assertEquals(listOf("system_server" to 240, "com.google.android.gms" to 180, "surfaceflinger" to 60), topList)
 
+        val dropScript = AndroidInspector.buildTrimMemoryScript(listOf("premium.nokaA"), disableGms = false, enableGms = false)
+        assertTrue(dropScript.contains("am send-trim-memory --user 0 'premium.nokaA' RUNNING_LOW"))
+        assertTrue(dropScript.contains("echo 3 > /proc/sys/vm/drop_caches"))
+
+        val disableGmsScript = AndroidInspector.buildTrimMemoryScript(emptyList(), disableGms = true, enableGms = false)
+        assertTrue(disableGmsScript.contains("pm disable-user --user 0 'com.google.android.gms'"))
+        assertTrue(disableGmsScript.contains("am force-stop --user 0 'com.google.android.gms'"))
+        assertTrue(disableGmsScript.contains("drop_caches"))
+
+        val enableGmsScript = AndroidInspector.buildTrimMemoryScript(emptyList(), disableGms = false, enableGms = true)
+        assertTrue(enableGmsScript.contains("pm enable --user 0 'com.google.android.gms'"))
+        assertFalse(enableGmsScript.contains("drop_caches"))
+
         // 3) Idle telemetry avoids heavy tasks/ps/udp IPC when no clone is running, and scopes ps to alive clones only.
         val dir = tempFolder.newFolder("idle-telemetry")
         val crypto = CryptoStore(dir)

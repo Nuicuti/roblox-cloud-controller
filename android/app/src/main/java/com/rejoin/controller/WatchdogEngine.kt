@@ -867,7 +867,9 @@ class WatchdogEngine(
             }
             "trim_ram" -> {
                 val pkgs = profiles.keys.ifEmpty { android.packages() }
-                android.trimMemoryAndClearCache(pkgs)
+                val manageGms = command.optBoolean("force", false)
+                val enableGms = command.optBoolean("enabled", false)
+                android.deepTrimAndToggleGms(pkgs, manageGms = manageGms, enableGms = enableGms)
             }
             "optimize_ram" -> {
                 val fpsCap = command.optInt("fpsCap", 0).coerceIn(0, 120)
