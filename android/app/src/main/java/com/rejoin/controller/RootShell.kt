@@ -1,6 +1,5 @@
 package com.rejoin.controller
 
-import android.os.Process
 import java.io.BufferedWriter
 import java.io.OutputStreamWriter
 import java.util.UUID
@@ -244,7 +243,7 @@ object RootShell {
     }
 
     fun hardenRuntime(packageName: String) {
-        val pid = Process.myPid()
+        val pid = android.os.Process.myPid()
         val qPkg = quote(packageName)
         val script = listOf(
             "echo -1000 > /proc/$pid/oom_score_adj 2>/dev/null || true",

@@ -993,7 +993,7 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
             try {
                 val mi = android.os.Debug.MemoryInfo()
                 android.os.Debug.getMemoryInfo(mi)
-                (mi.totalPss / 1024).takeIf { it > 0 }
+                (mi.getTotalPss() / 1024).takeIf { it > 0 }
             } catch (_: Exception) {
                 null
             }
