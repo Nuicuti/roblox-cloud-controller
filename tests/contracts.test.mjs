@@ -36,6 +36,12 @@ test('accepts rejoin config, rejoin commands, and global roblox / 6 clones', () 
   assert.equal(commandSchema.parse({ action: 'optimize_ram', fpsCap: 15, lowGraphics: true }).fpsCap, 15);
   assert.equal(commandSchema.parse({ action: 'manage_locked', targetId: 'u_0123456789abcdef' }).targetId, 'u_0123456789abcdef');
   assert.equal(commandSchema.parse({ action: 'manage_locked', force: true }).force, true);
+  assert.equal(commandSchema.parse({ action: 'add_spares', sealed: { key: 'a2V5', iv: 'aXY=', data: 'ZGF0YQ==' } }).action, 'add_spares');
+  assert.equal(commandSchema.parse({ action: 'check_spares' }).action, 'check_spares');
+  assert.equal(commandSchema.parse({ action: 'replace_from_spares', package: 'premium.nokaD' }).package, 'premium.nokaD');
+  assert.equal(commandSchema.parse({ action: 'replace_from_spares' }).action, 'replace_from_spares');
+  assert.equal(commandSchema.parse({ action: 'manage_spares', enabled: false }).enabled, false);
+  assert.equal(commandSchema.parse({ action: 'manage_spares', targetId: '__invalid__' }).targetId, '__invalid__');
   assert.equal(commandSchema.parse({ action: 'self_update' }).action, 'self_update');
 });
 
@@ -67,6 +73,8 @@ test('cannot submit remote shell or an arbitrary app package', () => {
     { action: 'open', package: 'com.android.settings' },
     { action: 'close', package: 'free.nokaA;id' },
     { action: 'manage_locked', targetId: '../bad' },
+    { action: 'replace_from_spares', package: 'com.android.settings' },
+    { action: 'manage_spares', targetId: '../bad' },
     { action: 'grid', rows: 0, cols: 2, gap: 6, top: 0, bottom: 0 },
     { action: 'set_watch', enabled: 'true' },
     { action: 'scan', extra: 'unknown' },

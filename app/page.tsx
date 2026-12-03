@@ -87,6 +87,10 @@ const actionNames: Record<string, string> = {
   fill_login: "Điền TK/MK đăng nhập",
   fill_login_all: "Điền TK/MK đăng nhập tất cả",
   manage_locked: "Quản lý danh sách tài khoản bị khóa",
+  add_spares: "Thêm acc vào Kho Dự Phòng",
+  check_spares: "Kiểm tra Database dự phòng",
+  replace_from_spares: "Thay acc từ Kho Dự Phòng",
+  manage_spares: "Quản lý Kho Dự Phòng",
   self_update: "Tự cập nhật APK",
 };
 
@@ -162,6 +166,9 @@ export default function Dashboard() {
   const [renamingDevice, setRenamingDevice] = useState<Device | null>(null);
   const [deletingDevice, setDeletingDevice] = useState<Device | null>(null);
   const [batchInput, setBatchInput] = useState("");
+  const [sparesOpen, setSparesOpen] = useState(false);
+  const [spareInput, setSpareInput] = useState("");
+  const [spareReplaceMode, setSpareReplaceMode] = useState(false);
   const [rows, setRows] = useState(2);
   const [cols, setCols] = useState(2);
   const [tab, setTab] = useState<"accounts" | "rejoin" | "activity">("accounts");
@@ -180,6 +187,12 @@ export default function Dashboard() {
   );
   const lockedAccounts = [...(current?.telemetry?.lockedAccounts ?? [])].sort((a, b) => b.detectedAt - a.detectedAt);
   const lockedUsernames = new Set(lockedAccounts.map(a => a.username.trim().toLowerCase()).filter(Boolean));
+  const spareAccounts = current?.telemetry?.spareAccounts ?? [];
+  const usableSpareCount = spareAccounts.filter(a => a.status !== "invalid").length;
+  const validSpareCount = spareAccounts.filter(a => a.status === "valid").length;
+  const invalidSpareCount = spareAccounts.filter(a => a.status === "invalid").length;
+  const emptyProfilesCount = profiles.filter(p => !p.hasAccount && !(p.hasCookie ?? false)).length;
+  const autoReplaceLocked = current?.telemetry?.autoReplaceLocked !== false;
   const activeCount = profiles.filter(p => p.enabled).length || profiles.length;
   const smartGrid = suggestGrid(activeCount);
   const online = isOnline(current?.telemetry?.lastSeen);
@@ -1011,6 +1024,11 @@ export default function Dashboard() {
                   <div className="panel-tabs">
                     <button className={tab === "accounts" ? "chosen" : ""} onClick={() => setTab("accounts")}>
                       Clone &amp; Trạng thái <span>{profiles.length}</span>
+                      {spareAccounts.length > 0 && (
+                        <span style={{ background: "#4fb4ff26", color: "#7cc8ff", marginLeft: 4 }}>
+                          Kho: {usableSpareCount}
+                        </span>
+                      )}
                       {lockedAccounts.length > 0 && (
                         <span style={{ background: "#f2949433", color: "#f29494", marginLeft: 4 }}>
                           Khóa: {lockedAccounts.length}
@@ -1192,6 +1210,24 @@ export default function Dashboard() {
                               </div>
 
                               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, justifyContent: "flex-end" }}>
+                                {!(profile.hasAccount || profile.hasCookie) && (
+                                  <button
+                                    className="row-action"
+                                    style={{
+                                      color: usableSpareCount > 0 ? "#b6f273" : "#8a96a8",
+                                      borderColor: usableSpareCount > 0 ? "#b6f27344" : "var(--border)",
+                                    }}
+                                    disabled={blocked || usableSpareCount === 0}
+                                    onClick={() => issue({ action: "replace_from_spares", package: profile.package })}
+                                    title={
+                                      usableSpareCount > 0
+                                        ? "Lấy 1 acc sạch từ Kho Dự Phòng để nạp & đăng nhập ngay vào clone này"
+                                        : "Kho Dự Phòng đang trống — bấm '+ Nhập vào Database' bên dưới để thêm acc"
+                                    }
+                                  >
+                                    <ArrowRight size={13} /> Thay acc DB
+                                  </button>
+                                )}
                                 <button className="text-button" disabled={blocked} onClick={() => openEditModal(profile)}>
                                   Import / Sửa
                                 </button>
@@ -1262,6 +1298,174 @@ export default function Dashboard() {
                           Chọn “Quét Clone” để nhận diện các bản clone đã cài trên máy Redfinger.
                         </div>
                       )}
+
+                      <div
+                        style={{
+                          marginTop: 18,
+                          padding: 14,
+                          borderRadius: 10,
+                          border: usableSpareCount > 0 ? "1px solid #4fb4ff44" : "1px solid var(--border)",
+                          background: usableSpareCount > 0 ? "rgba(79, 180, 255, 0.04)" : "rgba(255,255,255,0.015)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            marginBottom: spareAccounts.length > 0 ? 12 : 6,
+                          }}
+                        >
+                          <div>
+                            <h3 style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, margin: 0, fontSize: 14 }}>
+                              <Layers3 size={15} color={usableSpareCount > 0 ? "#7cc8ff" : "#8a96a8"} />
+                              Database / Kho Acc Dự Phòng
+                              <span
+                                className={`status-pill ${usableSpareCount > 0 ? "green" : "gray"}`}
+                                style={{ fontSize: 11 }}
+                              >
+                                Còn {usableSpareCount}/{spareAccounts.length}
+                              </span>
+                              {validSpareCount > 0 && (
+                                <span className="status-pill green" style={{ fontSize: 11 }}>
+                                  Cookie sống: {validSpareCount}
+                                </span>
+                              )}
+                              {invalidSpareCount > 0 && (
+                                <span className="status-pill red" style={{ fontSize: 11 }}>
+                                  Hết hạn: {invalidSpareCount}
+                                </span>
+                              )}
+                            </h3>
+                            <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8a96a8" }}>
+                              Lưu trữ danh sách acc dự phòng (mã hóa E2EE trên máy) để kiểm tra còn bao nhiêu acc hợp lệ
+                              và tự động hoặc bấm thay vào clone vừa bị cách ly.
+                            </p>
+                          </div>
+
+                          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="row-action"
+                              disabled={blocked}
+                              style={{
+                                color: autoReplaceLocked ? "#b6f273" : "#8a96a8",
+                                borderColor: autoReplaceLocked ? "#b6f27344" : "var(--border)",
+                              }}
+                              onClick={() => issue({ action: "manage_spares", enabled: !autoReplaceLocked })}
+                              title="Khi phát hiện acc bị khóa và cách ly, tự động lấy 1 acc sạch trong Kho Dự Phòng đăng nhập thay vào"
+                            >
+                              {autoReplaceLocked ? "Tự thay khi khóa: BẬT" : "Tự thay khi khóa: TẮT"}
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary compact"
+                              disabled={blocked || !current?.telemetry?.publicKey}
+                              onClick={() => {
+                                setError("");
+                                setSpareInput("");
+                                setSpareReplaceMode(false);
+                                setSparesOpen(true);
+                              }}
+                            >
+                              <Plus size={14} /> Nhập vào Database
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary compact"
+                              disabled={blocked || !spareAccounts.length}
+                              onClick={() => issue({ action: "check_spares" })}
+                              title="Kiểm tra toàn bộ cookie trong Kho Dự Phòng xem còn bao nhiêu acc sống, loại acc bị khóa"
+                            >
+                              <RefreshCw size={14} /> Kiểm tra DB
+                            </button>
+                            <button
+                              type="button"
+                              className="primary compact"
+                              disabled={blocked || emptyProfilesCount === 0 || usableSpareCount === 0}
+                              onClick={() => issue({ action: "replace_from_spares" })}
+                              title={
+                                emptyProfilesCount === 0
+                                  ? "Chưa có tab nào trống tài khoản"
+                                  : `Thay acc dự phòng vào ${emptyProfilesCount} tab trống & mở lại`
+                              }
+                            >
+                              <ArrowRight size={14} /> Thay {emptyProfilesCount > 0 ? `${emptyProfilesCount} ô trống` : "ô trống"}
+                            </button>
+                            {invalidSpareCount > 0 && (
+                              <button
+                                type="button"
+                                className="row-action"
+                                style={{ color: "#f2cb73", borderColor: "#f2cb7344" }}
+                                disabled={blocked}
+                                onClick={() => issue({ action: "manage_spares", targetId: "__invalid__" })}
+                              >
+                                Xóa {invalidSpareCount} hết hạn
+                              </button>
+                            )}
+                            {spareAccounts.length > 0 && (
+                              <button
+                                type="button"
+                                className="row-action"
+                                style={{ color: "#f29494", borderColor: "#f2949433" }}
+                                disabled={blocked}
+                                onClick={() => issue({ action: "manage_spares", force: true })}
+                                title="Xóa toàn bộ tài khoản trong Kho Dự Phòng"
+                              >
+                                <Trash2 size={13} /> Xóa kho
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {spareAccounts.length > 0 && (
+                          <div className="account-list" style={{ gap: 6, maxHeight: 260, overflowY: "auto" }}>
+                            {spareAccounts.map((sp, idx) => (
+                              <div
+                                key={sp.id}
+                                className="account-row"
+                                style={{ padding: "8px 12px", background: "rgba(18, 22, 31, 0.72)" }}
+                              >
+                                <div className="noka-icon" style={{ width: 28, height: 28, fontSize: 12 }}>
+                                  #{idx + 1}
+                                </div>
+                                <div className="account-info">
+                                  <b>{sp.username || "(Chỉ có cookie)"}</b>
+                                  <div className="status-badges">
+                                    {sp.hasCookie && <span className="status-pill blue">Có Cookie</span>}
+                                    {sp.hasPassword && <span className="status-pill gray">Có TK/MK</span>}
+                                    {sp.status === "valid" ? (
+                                      <span className="status-pill green">Còn sống</span>
+                                    ) : sp.status === "invalid" ? (
+                                      <span className="status-pill red">Hết hạn (401)</span>
+                                    ) : (
+                                      <span className="status-pill gray">Chưa kiểm tra</span>
+                                    )}
+                                  </div>
+                                  {sp.statusMessage && (
+                                    <small style={{ color: sp.status === "invalid" ? "#f29494" : undefined }}>
+                                      {sp.statusMessage}
+                                    </small>
+                                  )}
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="row-action"
+                                    style={{ color: "#f29494", borderColor: "#f2949433" }}
+                                    disabled={blocked}
+                                    onClick={() => issue({ action: "manage_spares", targetId: sp.id })}
+                                  >
+                                    <Trash2 size={13} /> Xóa
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
 
                       <div
                         style={{
@@ -2359,6 +2563,82 @@ export default function Dashboard() {
 
             <button className="primary full" disabled={pending}>
               {batchAutoLogin ? "Mã hóa, Gửi & Nạp cookie mở lại" : "Mã hóa và gửi đến máy"} <ArrowRight size={16} />
+            </button>
+            {error && <p className="error-text">{error}</p>}
+          </form>
+        </Modal>
+      )}
+
+      {sparesOpen && (
+        <Modal title="Nhập tài khoản vào Database / Kho Dự Phòng" onClose={() => setSparesOpen(false)}>
+          <p className="muted">
+            Mỗi dòng 1 acc: <code>username:password</code>, <code>username:password:cookie</code>,{" "}
+            <code>username::cookie</code> hoặc chỉ <code>_|WARNING:...</code> (tối đa 200 dòng/lần, không giới hạn
+            theo số clone).
+          </p>
+          <form
+            onSubmit={async event => {
+              event.preventDefault();
+              setPending(true);
+              setError("");
+              try {
+                const lines = spareInput
+                  .split(/\r?\n/)
+                  .map(l => l.trim())
+                  .filter(Boolean);
+                if (!lines.length) throw new Error("Chưa nhập dòng tài khoản nào.");
+                const records = lines.map((line, idx) => {
+                  const item = parseCredentialLine(line);
+                  if (!item.cookie && (!item.username || !item.password)) {
+                    throw new Error(`Dòng ${idx + 1} cần có cookie hoặc username:password.`);
+                  }
+                  return {
+                    package: "",
+                    username: item.username,
+                    password: item.password,
+                    cookie: item.cookie,
+                  };
+                });
+                if (!current?.telemetry?.publicKey) throw new Error("Máy chưa gửi khóa public key.");
+                const sealed = await sealAccounts(current.telemetry.publicKey, records);
+                await send({ action: "add_spares", sealed, force: spareReplaceMode });
+                setSpareInput("");
+                setSparesOpen(false);
+                setNotice(`Đã mã hóa và thêm ${records.length} tài khoản vào Kho Dự Phòng.`);
+                void refresh();
+              } catch (problem) {
+                setError(problem instanceof Error ? problem.message : "Chưa thêm được tài khoản dự phòng.");
+              } finally {
+                setPending(false);
+              }
+            }}
+          >
+            <label>
+              Danh sách acc dự phòng (mỗi dòng 1 tài khoản)
+              <textarea
+                rows={8}
+                required
+                autoComplete="off"
+                spellCheck={false}
+                value={spareInput}
+                onChange={e => setSpareInput(e.target.value)}
+                placeholder={"acc_duphong1:pass123\nacc_duphong2:pass456:_|WARNING:-DO-NOT-SHARE-THIS...\n_|WARNING:-DO-NOT-SHARE-THIS..."}
+              />
+            </label>
+            <label className="checkbox-label" style={{ marginTop: 10 }}>
+              <input
+                type="checkbox"
+                checked={spareReplaceMode}
+                onChange={e => setSpareReplaceMode(e.target.checked)}
+              />{" "}
+              Xóa sạch kho cũ trước khi nhập danh sách mới này
+            </label>
+            <div className="privacy-note">
+              <ShieldCheck size={16} />
+              Dữ liệu được mã hóa RSA-OAEP + AES-256-GCM trực tiếp trên trình duyệt; chỉ máy Redfinger giải mã được.
+            </div>
+            <button className="primary full" disabled={pending}>
+              Lưu vào Database Dự Phòng <ArrowRight size={16} />
             </button>
             {error && <p className="error-text">{error}</p>}
           </form>

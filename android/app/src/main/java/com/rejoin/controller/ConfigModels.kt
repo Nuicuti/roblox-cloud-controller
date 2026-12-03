@@ -410,3 +410,58 @@ data class LockedAccountRecord(
         }
     }
 }
+
+data class SpareAccountRecord(
+    val id: String,
+    val username: String,
+    val password: String,
+    val cookie: String,
+    val status: String = "unverified",
+    val statusMessage: String = "",
+    val addedAt: Long = System.currentTimeMillis(),
+    val checkedAt: Long? = null,
+) {
+    fun toJson(includeSecrets: Boolean = false): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("username", username)
+        put("hasPassword", password.isNotEmpty())
+        put("hasCookie", cookie.isNotEmpty())
+        put("status", status)
+        put("statusMessage", statusMessage)
+        put("addedAt", addedAt)
+        checkedAt?.let { put("checkedAt", it) }
+        if (includeSecrets) {
+            put("password", password)
+            put("cookie", cookie)
+        }
+    }
+
+    companion object {
+        fun computeId(username: String, rawCookie: String): String {
+            val cleanCookie = rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
+            val seed = if (cleanCookie.isNotEmpty()) {
+                "ck:$cleanCookie"
+            } else {
+                "usr:${username.trim().lowercase()}"
+            }
+            return "sp_${ConfigLimits.sha256Prefix16(seed)}"
+        }
+
+        fun fromJson(obj: JSONObject): SpareAccountRecord {
+            val user = obj.optString("username", "").trim()
+            val pass = obj.optString("password", "")
+            val ck = obj.optString("cookie", "").trim().removePrefix(".ROBLOSECURITY=").trim()
+            val rawId = obj.optString("id", "").trim()
+            return SpareAccountRecord(
+                id = rawId.ifEmpty { computeId(user, ck) },
+                username = user,
+                password = pass,
+                cookie = ck,
+                status = obj.optString("status", "unverified"),
+                statusMessage = obj.optString("statusMessage", ""),
+                addedAt = obj.optLong("addedAt", System.currentTimeMillis()),
+                checkedAt = if (obj.has("checkedAt")) obj.optLong("checkedAt") else null,
+            )
+        }
+    }
+}

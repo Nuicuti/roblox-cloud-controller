@@ -55,7 +55,7 @@ class CryptoStore(private val storageDir: File) {
         }
     }
 
-    fun decryptAccounts(sealed: JSONObject): List<AccountRecord> {
+    private fun decryptJsonArray(sealed: JSONObject, maxItems: Int): JSONArray {
         val kp = ensureKeyPair()
         val decoder = Base64.getDecoder()
         val wrappedKey = decoder.decode(sealed.getString("key"))
@@ -74,7 +74,12 @@ class CryptoStore(private val storageDir: File) {
         if (plainBytes.size > 120_000) throw AgentException("Dữ liệu giải mã vượt quá giới hạn.")
 
         val arr = JSONArray(String(plainBytes, Charsets.UTF_8))
-        if (arr.length() !in 1..36) throw AgentException("Số lượng tài khoản không hợp lệ.")
+        if (arr.length() !in 1..maxItems) throw AgentException("Số lượng tài khoản không hợp lệ.")
+        return arr
+    }
+
+    fun decryptAccounts(sealed: JSONObject): List<AccountRecord> {
+        val arr = decryptJsonArray(sealed, maxItems = 36)
         val list = mutableListOf<AccountRecord>()
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
@@ -95,6 +100,38 @@ class CryptoStore(private val storageDir: File) {
                 throw AgentException("Thông tin tài khoản ngoài giới hạn cho phép.")
             }
             list.add(AccountRecord(pkg, user, pass, cookie))
+        }
+        return list
+    }
+
+    fun decryptSpareAccounts(sealed: JSONObject): List<SpareAccountRecord> {
+        val arr = decryptJsonArray(sealed, maxItems = 200)
+        val allowedKeys = setOf("package", "username", "password", "cookie")
+        val list = mutableListOf<SpareAccountRecord>()
+        for (i in 0 until arr.length()) {
+            val item = arr.getJSONObject(i)
+            val keys = item.keys().asSequence().toSet()
+            if (!allowedKeys.containsAll(keys) || !keys.containsAll(setOf("username", "password", "cookie"))) {
+                throw AgentException("Định dạng tài khoản dự phòng không hợp lệ.")
+            }
+            val user = item.getString("username").trim()
+            val pass = item.getString("password")
+            val cookie = item.getString("cookie").trim().removePrefix(".ROBLOSECURITY=").trim()
+            if (user.length > 80 ||
+                cookie.length > 20000 ||
+                pass.length > 200 ||
+                (cookie.isEmpty() && (user.isEmpty() || pass.isEmpty()))
+            ) {
+                throw AgentException("Thông tin tài khoản dự phòng ngoài giới hạn cho phép.")
+            }
+            list.add(
+                SpareAccountRecord(
+                    id = SpareAccountRecord.computeId(user, cookie),
+                    username = user,
+                    password = pass,
+                    cookie = cookie,
+                ),
+            )
         }
         return list
     }

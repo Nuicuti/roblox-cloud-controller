@@ -94,6 +94,27 @@ export const commandSchema = z.discriminatedUnion("action", [
     targetId: lockedTargetIdSchema.optional(),
     force: z.boolean().optional(),
   }).strict(),
+  z.object({
+    action: z.literal("add_spares"),
+    sealed: z.object({
+      key: z.string().regex(/^[A-Za-z0-9+/=]+$/).max(1024),
+      iv: z.string().regex(/^[A-Za-z0-9+/=]+$/).max(32),
+      data: z.string().regex(/^[A-Za-z0-9+/=]+$/).max(180000),
+    }).strict(),
+    force: z.boolean().optional(),
+  }).strict(),
+  z.object({ action: z.literal("check_spares") }).strict(),
+  z.object({
+    action: z.literal("replace_from_spares"),
+    package: packageSchema.optional(),
+    force: z.boolean().optional(),
+  }).strict(),
+  z.object({
+    action: z.literal("manage_spares"),
+    targetId: lockedTargetIdSchema.optional(),
+    enabled: z.boolean().optional(),
+    force: z.boolean().optional(),
+  }).strict(),
   z.object({ action: z.literal("self_update") }).strict(),
 ]);
 
@@ -104,6 +125,17 @@ export type LockedAccount = {
   lastLabel: string;
   reason: string;
   detectedAt: number;
+};
+
+export type SpareAccount = {
+  id: string;
+  username: string;
+  hasPassword: boolean;
+  hasCookie: boolean;
+  status: "unverified" | "valid" | "invalid";
+  statusMessage?: string;
+  addedAt: number;
+  checkedAt?: number;
 };
 
 export type RejoinConfig = z.infer<typeof rejoinConfigSchema>;
@@ -180,6 +212,8 @@ export type Device = {
     streamConnected?: boolean;
     profiles?: Record<string, Profile>;
     lockedAccounts?: LockedAccount[];
+    spareAccounts?: SpareAccount[];
+    autoReplaceLocked?: boolean;
     grid?: { rows: number; cols: number };
     freeform?: boolean;
     error?: string;

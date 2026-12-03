@@ -72,7 +72,11 @@ test('rejoin config and global roblox packages pass rules while invalid bounds f
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/fill2'), { ...baseCmd, id: 'fill2', action: 'fill_login_all' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/lock1'), { ...baseCmd, id: 'lock1', action: 'manage_locked', targetId: 'u_0123456789abcdef' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/lock2'), { ...baseCmd, id: 'lock2', action: 'manage_locked', force: true }));
+  await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/spr1'), { ...baseCmd, id: 'spr1', action: 'check_spares' }));
+  await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/spr2'), { ...baseCmd, id: 'spr2', action: 'replace_from_spares', package: 'premium.nokaD' }));
+  await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/spr3'), { ...baseCmd, id: 'spr3', action: 'manage_spares', enabled: true }));
   await assertFails(set(ref(db, base + '/devices/deviceA/inbox/lockbad'), { ...baseCmd, id: 'lockbad', action: 'manage_locked', targetId: '../bad' }));
+  await assertFails(set(ref(db, base + '/devices/deviceA/inbox/sprbad'), { ...baseCmd, id: 'sprbad', action: 'replace_from_spares', package: 'com.android.settings' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/full1'), { ...baseCmd, id: 'full1', action: 'fullscreen', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/minp1'), { ...baseCmd, id: 'minp1', action: 'minimize', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/min1'), { ...baseCmd, id: 'min1', action: 'minimize_all' }));

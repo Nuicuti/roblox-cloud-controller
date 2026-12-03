@@ -1532,4 +1532,154 @@ class WatchdogEngineTest {
         assertFalse("arx.nokaA" in throwingEngine.accounts)
         assertEquals(2, throwingEngine.lockedAccounts.size)
     }
+
+    @Test
+    fun `spare account pool checks status quarantines locked spares and replaces quarantined slots automatically or on demand`() {
+        val dir = tempFolder.newFolder("spare-pool")
+        val crypto = CryptoStore(dir)
+        val installedPkgs = listOf("premium.nokaA", "premium.nokaB")
+        val probes = mutableMapOf(
+            "premium.nokaB" to CookieInstaller.SqliteCookieProbe(
+                supported = true,
+                hasDb = true,
+                cookieValue = "_|WARNING:cookie_banned_cloneB",
+                cookieStatus = "locked",
+                username = "BannedCloneB",
+                lockReason = "Roblox: User is moderated",
+            ),
+        )
+        val opened = mutableListOf<String>()
+        val closed = mutableListOf<String>()
+        val cleared = mutableListOf<String>()
+        val injected = mutableListOf<Pair<String, String>>()
+        val filledUsers = mutableListOf<String>()
+
+        val dev = object : AndroidDevice {
+            override fun packages() = installedPkgs
+            override fun running(pkg: String) = pkg in opened
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun probeCookieDb(pkg: String, verifyRemote: Boolean): CookieInstaller.SqliteCookieProbe {
+                val p = probes[pkg] ?: return CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+                return if (verifyRemote) {
+                    p
+                } else {
+                    p.copy(cookieStatus = if (p.hasDb && p.cookieValue.isNotEmpty()) "unverified" else "none", username = "", lockReason = "")
+                }
+            }
+            override fun clearPackageCookies(pkg: String): Boolean {
+                cleared.add(pkg)
+                probes[pkg] = CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+                return true
+            }
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun freeformSupported() = true
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {
+                opened.add(pkg)
+            }
+            override fun close(pkg: String) {
+                closed.add(pkg)
+                opened.remove(pkg)
+            }
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String) = 1
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "12"
+        }
+
+        val engine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            cookieWriter = { acc ->
+                injected.add(acc.packageName to acc.cookie)
+                probes[acc.packageName] = CookieInstaller.SqliteCookieProbe(
+                    supported = true,
+                    hasDb = true,
+                    cookieValue = acc.cookie,
+                    cookieStatus = "valid",
+                    username = acc.username,
+                )
+                CookieInstaller.InstallResult("valid", "OK")
+            },
+            loginFiller = { acc ->
+                filledUsers.add("${acc.packageName}:${acc.username}")
+                FillLoginResult("logged_in", "OK")
+            },
+            spareChecker = { ck ->
+                when (ck.trim()) {
+                    "_|WARNING:spare_good_1" -> CookieInstaller.AccountCheckResult("valid", "SpareGood1")
+                    "_|WARNING:spare_locked_2" -> CookieInstaller.AccountCheckResult("locked", "SpareLocked2", "Roblox: Account Deleted")
+                    "_|WARNING:spare_expired_3" -> CookieInstaller.AccountCheckResult("invalid", "", "HTTP 401")
+                    else -> CookieInstaller.AccountCheckResult("unverified", "")
+                }
+            },
+        )
+        engine.scan()
+
+        // 1) Import spare pool via E2EE add_spares (no clone-package requirement).
+        val sparesSealed = sealTestAccounts(
+            crypto,
+            listOf(
+                mapOf("package" to "", "username" to "SpareExpired3", "password" to "", "cookie" to "_|WARNING:spare_expired_3"),
+                mapOf("package" to "", "username" to "SpareLocked2", "password" to "", "cookie" to "_|WARNING:spare_locked_2"),
+                mapOf("package" to "", "username" to "", "password" to "", "cookie" to "_|WARNING:spare_good_1"),
+                mapOf("package" to "", "username" to "SparePass4", "password" to "pass444", "cookie" to ""),
+            ),
+        )
+        val addMsg = engine.execute(JSONObject().put("action", "add_spares").put("sealed", sparesSealed))
+        assertTrue(addMsg.contains("Đã thêm 4 acc"))
+        assertEquals(4, engine.spareAccounts.size)
+
+        // 2) check_spares validates each cookie, quarantines SpareLocked2 directly to lockedAccounts, marks expired & valid.
+        val checkMsg = engine.execute(JSONObject().put("action", "check_spares"))
+        assertTrue(checkMsg.contains("2/3 acc dùng được"))
+        assertTrue(checkMsg.contains("1 cookie sống"))
+        assertTrue(checkMsg.contains("đã loại 1 bị khóa"))
+        assertEquals(3, engine.spareAccounts.size)
+        assertTrue(engine.lockedAccounts.values.any { it.username == "SpareLocked2" })
+
+        val tele = engine.buildTelemetry(includeDiag = false)
+        assertTrue(tele.getBoolean("autoReplaceLocked"))
+        val teleSpares = tele.getJSONArray("spareAccounts")
+        assertEquals(3, teleSpares.length())
+        for (i in 0 until teleSpares.length()) {
+            val row = teleSpares.getJSONObject(i)
+            assertFalse(row.has("cookie"))
+            assertFalse(row.has("password"))
+        }
+
+        // 3) Deep status catches BannedCloneB on nokaB -> quarantines it AND auto-replaces with SpareGood1!
+        val statusMsg = engine.execute(JSONObject().put("action", "status").put("force", true))
+        assertTrue(statusMsg.contains("1 acc bị khóa"))
+        assertTrue(statusMsg.contains("SpareGood1"))
+        assertTrue("premium.nokaB" in cleared)
+        assertEquals("SpareGood1", engine.profiles["premium.nokaB"]?.username)
+        assertEquals("logged_in", engine.profiles["premium.nokaB"]?.loginStatus)
+        assertTrue("premium.nokaB" in opened)
+        assertEquals(listOf("premium.nokaB" to "_|WARNING:spare_good_1"), injected)
+        assertTrue(engine.lockedAccounts.values.any { it.username == "BannedCloneB" })
+        assertEquals(2, engine.spareAccounts.size)
+
+        // 4) Manual replace_from_spares fills empty nokaA with SparePass4 (skipping expired SpareExpired3).
+        val repMsg = engine.execute(JSONObject().put("action", "replace_from_spares"))
+        assertTrue(repMsg.contains("SparePass4"))
+        assertEquals("SparePass4", engine.profiles["premium.nokaA"]?.username)
+        assertEquals(listOf("premium.nokaA:SparePass4"), filledUsers)
+        assertEquals("logged_in", engine.profiles["premium.nokaA"]?.loginStatus)
+        assertEquals(1, engine.spareAccounts.size)
+
+        // 5) Reload persists remaining spare & clean_invalid removes expired SpareExpired3.
+        val reloaded = WatchdogEngine(storageDir = dir, android = dev, crypto = crypto)
+        assertEquals(1, reloaded.spareAccounts.size)
+        assertEquals("invalid", reloaded.spareAccounts.values.first().status)
+        val purgeMsg = reloaded.execute(JSONObject().put("action", "manage_spares").put("targetId", "__invalid__"))
+        assertTrue(purgeMsg.contains("Đã xóa 1 acc hết hạn"))
+        assertEquals(0, reloaded.spareAccounts.size)
+    }
 }
