@@ -6,7 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
-class AgentException(message: String) : Exception(message)
+open class AgentException(message: String) : Exception(message)
 
 data class ResolvedShareTarget(val placeId: String, val jobId: String)
 
