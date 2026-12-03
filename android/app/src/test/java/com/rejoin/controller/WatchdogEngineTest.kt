@@ -1391,8 +1391,18 @@ class WatchdogEngineTest {
             override fun surfaces() = ""
             override fun uiTreeXml() = ""
             override fun accessibilityTexts(): Map<String, List<String>>? = accMap.takeIf { it.isNotEmpty() }
-            override fun probeCookieDb(pkg: String, verifyRemote: Boolean) =
-                probes[pkg] ?: CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+            override fun probeCookieDb(pkg: String, verifyRemote: Boolean): CookieInstaller.SqliteCookieProbe {
+                val p = probes[pkg] ?: return CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+                return if (verifyRemote) {
+                    p
+                } else {
+                    p.copy(
+                        cookieStatus = if (p.hasDb && p.cookieValue.isNotEmpty()) "unverified" else "none",
+                        username = "",
+                        lockReason = "",
+                    )
+                }
+            }
             override fun clearPackageCookies(pkg: String): Boolean {
                 clearedCookies.add(pkg)
                 probes[pkg] = CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)

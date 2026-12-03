@@ -48,7 +48,7 @@ jobs:
           set -o pipefail
           if ! gradle testDebugUnitTest assembleDebug -PrejoinVersionCode=${{ github.run_number }} -PrejoinVersionName="2.0.${{ github.run_number }}" --no-daemon --console=plain > gradle.log 2>&1; then
             cat gradle.log
-            (grep -A 6 -E "^e:|FAILURE:|What went wrong:" gradle.log || tail -n 10 gradle.log) | head -n 8 | while IFS= read -r line; do echo "::error::$line"; done
+            (grep -A 5 -E "^e:|FAILED|AssertionError|FAILURE:|What went wrong:" gradle.log || tail -n 15 gradle.log) | head -n 15 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           fi
           cat gradle.log
