@@ -1276,7 +1276,28 @@ class WatchdogEngine(
             throw AgentException("Tài khoản ${locked.username.ifEmpty { profile.label }} đang bị khóa (${locked.reason}) — đã đăng xuất và chặn đăng nhập lại.")
         }
         val acc = effectiveAccountFor(profile)
-        val loggedOutManual = acc == null
+        val hasVaultCookie = acc != null && acc.cookie.isNotEmpty()
+        val loggedOutManual = leaveTap == null && (
+            (!hasVaultCookie && (
+                profile.loginStatus == "logged_out" ||
+                    profile.healthState == "auth_required" ||
+                    profile.sqliteStatus == "none" ||
+                    (profile.username.isBlank() &&
+                        try {
+                            val probe = android.probeCookieDb(pkg, verifyRemote = false)
+                            if (probe.supported && !probe.hasDb) {
+                                profile.sqliteStatus = "none"
+                                profile.loginStatus = "logged_out"
+                                true
+                            } else {
+                                false
+                            }
+                        } catch (_: Exception) {
+                            false
+                        })
+                )) ||
+                (acc != null && acc.cookie.isEmpty() && acc.password.isNotEmpty() && profile.loginStatus == "logged_out")
+            )
         profile.enabled = true
         profile.error = null
         profile.healthState = "booting"
