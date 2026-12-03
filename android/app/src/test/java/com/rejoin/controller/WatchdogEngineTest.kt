@@ -1337,4 +1337,187 @@ class WatchdogEngineTest {
         assertTrue(closeAllCmd.contains("am force-stop --user 0 'premium.nokaA' >/dev/null 2>&1 &"))
         assertTrue(closeAllCmd.contains("am force-stop --user 0 'premium.nokaF' >/dev/null 2>&1 & wait"))
     }
+
+    @Test
+    fun `locked account detection logs out wipes cookies moves to separate list and blocks relogin`() {
+        val dir = tempFolder.newFolder("locked-quarantine")
+        val crypto = CryptoStore(dir)
+        val installedPkgs = mutableListOf("premium.nokaA", "premium.nokaB")
+        val probes = mutableMapOf(
+            "premium.nokaA" to CookieInstaller.SqliteCookieProbe(
+                supported = true,
+                hasDb = true,
+                cookieValue = "_|WARNING:cookie_locked_1",
+                cookieStatus = "valid",
+                username = "LockedUserA",
+            ),
+            "premium.nokaB" to CookieInstaller.SqliteCookieProbe(
+                supported = true,
+                hasDb = true,
+                cookieValue = "_|WARNING:cookie_banned_2",
+                cookieStatus = "locked",
+                username = "BannedUserB",
+                lockReason = "Roblox: Ban 7 Days",
+            ),
+        )
+        val accMap = mutableMapOf<String, List<String>>()
+        val closed = mutableListOf<String>()
+        val clearedCookies = mutableListOf<String>()
+        val injected = mutableListOf<String>()
+
+        // 1) Pure Roblox API & UI lock parsers.
+        assertEquals(
+            "locked",
+            AndroidInspector.inspectUiTexts(listOf("Account Deleted", "Moderator Note", "Log Out"), emptyList()),
+        )
+        assertEquals(
+            "auth_required",
+            AndroidInspector.inspectUiTexts(listOf("Arkose Labs", "Verify you are human"), emptyList()),
+        )
+        assertNotNull(CookieInstaller.parseNotApprovedReason("""{"punishmentId":123,"punishmentTypeDescription":"Ban 7 Days"}"""))
+        assertNull(CookieInstaller.parseNotApprovedReason("""{"punishmentTypeDescription":"Warn"}"""))
+        assertNull(CookieInstaller.parseNotApprovedReason("{}"))
+        assertNotNull(CookieInstaller.parseAuthenticatedErrorLockReason(403, """{"errors":[{"message":"User is moderated."}]}"""))
+        assertTrue(CookieInstaller.parseUserBannedFlag("""{"id":1,"isBanned":true}"""))
+        assertFalse(CookieInstaller.parseUserBannedFlag("""{"id":1,"isBanned":false}"""))
+
+        val dev = object : AndroidDevice {
+            override fun packages() = installedPkgs.toList()
+            override fun running(pkg: String) = pkg in accMap
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = accMap.takeIf { it.isNotEmpty() }
+            override fun probeCookieDb(pkg: String, verifyRemote: Boolean) =
+                probes[pkg] ?: CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+            override fun clearPackageCookies(pkg: String): Boolean {
+                clearedCookies.add(pkg)
+                probes[pkg] = CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+                return true
+            }
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun freeformSupported() = true
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {}
+            override fun close(pkg: String) {
+                closed.add(pkg)
+                accMap.remove(pkg)
+            }
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String) = 1
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "12"
+        }
+
+        val engine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            cookieWriter = { acc ->
+                injected.add(acc.packageName)
+                CookieInstaller.InstallResult("valid", "OK")
+            },
+        )
+        engine.scan()
+
+        // 2) Deep status detects BannedUserB in SQLite (status="locked") -> logs out, wipes DB, moves to lockedAccounts.
+        val statusMsg = engine.execute(JSONObject().put("action", "status").put("force", true))
+        assertTrue(statusMsg.contains("1 acc bị khóa"))
+        assertTrue("premium.nokaB" in closed)
+        assertTrue("premium.nokaB" in clearedCookies)
+        assertFalse("premium.nokaB" in engine.accounts)
+        assertEquals("", engine.profiles["premium.nokaB"]?.username)
+        assertEquals("logged_out", engine.profiles["premium.nokaB"]?.loginStatus)
+        assertEquals(false, engine.profiles["premium.nokaB"]?.autoReopen)
+        assertEquals(1, engine.lockedAccounts.size)
+        assertTrue(engine.lockedAccounts.values.any { it.username == "BannedUserB" })
+
+        // 3) Live Watchdog detects Account Deleted UI on LockedUserA -> closes, clears cookies, quarantines.
+        closed.clear()
+        clearedCookies.clear()
+        accMap["premium.nokaA"] = listOf("Account Deleted", "Moderator Note", "Offensive Item", "Log Out")
+        engine.profiles["premium.nokaA"]?.enabled = true
+        engine.execute(
+            JSONObject().put("action", "set_rejoin_config").put(
+                "config",
+                RejoinConfig(enabled = true, placeId = "107573139811370", checkIntervalSec = 5).toJson(),
+            ),
+        )
+        engine.watchdog(50_000)
+        assertTrue("premium.nokaA" in closed)
+        assertTrue("premium.nokaA" in clearedCookies)
+        assertFalse("premium.nokaA" in engine.accounts)
+        assertEquals("", engine.profiles["premium.nokaA"]?.username)
+        assertEquals(false, engine.profiles["premium.nokaA"]?.enabled)
+        assertEquals(2, engine.lockedAccounts.size)
+
+        // 4) Telemetry exposes lockedAccounts safely without leaking cookieHash, and blocks re-importing same locked user/cookie.
+        val tele = engine.buildTelemetry(includeDiag = false)
+        val teleLocked = tele.getJSONArray("lockedAccounts")
+        assertEquals(2, teleLocked.length())
+        assertFalse(teleLocked.getJSONObject(0).has("cookieHash"))
+
+        val fakeSealed = sealTestAccounts(
+            crypto,
+            listOf(
+                mapOf("package" to "premium.nokaA", "username" to "LockedUserA", "password" to "pass123", "cookie" to "_|WARNING:cookie_locked_1"),
+            ),
+        )
+        var blockedImport = false
+        try {
+            engine.execute(JSONObject().put("action", "set_accounts").put("sealed", fakeSealed))
+        } catch (e: AgentException) {
+            blockedImport = e.message?.contains("bị khóa") == true
+        }
+        assertTrue(blockedImport)
+
+        // 5) Even across restart + package rename (Noka ARX), quarantined accounts stay in lockedAccounts & never inherit or login.
+        installedPkgs.clear()
+        installedPkgs.addAll(listOf("arx.nokaA", "arx.nokaB"))
+        val reloaded = WatchdogEngine(storageDir = dir, android = dev, crypto = crypto)
+        assertEquals(2, reloaded.lockedAccounts.size)
+        reloaded.scan()
+        assertFalse("arx.nokaA" in reloaded.accounts)
+        assertFalse("arx.nokaB" in reloaded.accounts)
+        assertTrue(injected.isEmpty())
+
+        // 6) Explicit manage_locked unblocks the account so it can be assigned again.
+        val lockId = reloaded.lockedAccounts.values.first { it.username == "LockedUserA" }.id
+        val unlockMsg = reloaded.execute(JSONObject().put("action", "manage_locked").put("targetId", lockId))
+        assertTrue(unlockMsg.contains("LockedUserA"))
+        assertEquals(1, reloaded.lockedAccounts.size)
+        val okMsg = reloaded.execute(
+            JSONObject().put("action", "set_accounts").put(
+                "sealed",
+                sealTestAccounts(
+                    crypto,
+                    listOf(
+                        mapOf("package" to "arx.nokaA", "username" to "LockedUserA", "password" to "pass123", "cookie" to "_|WARNING:cookie_new"),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(okMsg.contains("Đã lưu"))
+        assertTrue("arx.nokaA" in reloaded.accounts)
+
+        // 7) Live login encountering CookieInstaller.LockedAccountException quarantines & wipes cookies immediately.
+        closed.clear()
+        clearedCookies.clear()
+        val throwingEngine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            cookieWriter = {
+                throw CookieInstaller.LockedAccountException("Roblox: Account Terminated", "LockedUserA")
+            },
+        )
+        val loginLockMsg = throwingEngine.execute(JSONObject().put("action", "login").put("package", "arx.nokaA"))
+        assertTrue(loginLockMsg.contains("bị khóa"))
+        assertTrue("arx.nokaA" in closed)
+        assertTrue("arx.nokaA" in clearedCookies)
+        assertFalse("arx.nokaA" in throwingEngine.accounts)
+        assertEquals(2, throwingEngine.lockedAccounts.size)
+    }
 }

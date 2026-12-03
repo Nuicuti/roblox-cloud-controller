@@ -70,6 +70,9 @@ test('rejoin config and global roblox packages pass rules while invalid bounds f
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/login1'), { ...baseCmd, id: 'login1', action: 'login', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/fill1'), { ...baseCmd, id: 'fill1', action: 'fill_login', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/fill2'), { ...baseCmd, id: 'fill2', action: 'fill_login_all' }));
+  await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/lock1'), { ...baseCmd, id: 'lock1', action: 'manage_locked', targetId: 'u_0123456789abcdef' }));
+  await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/lock2'), { ...baseCmd, id: 'lock2', action: 'manage_locked', force: true }));
+  await assertFails(set(ref(db, base + '/devices/deviceA/inbox/lockbad'), { ...baseCmd, id: 'lockbad', action: 'manage_locked', targetId: '../bad' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/full1'), { ...baseCmd, id: 'full1', action: 'fullscreen', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/minp1'), { ...baseCmd, id: 'minp1', action: 'minimize', package: 'premium.nokaA' }));
   await assertSucceeds(set(ref(db, base + '/devices/deviceA/inbox/min1'), { ...baseCmd, id: 'min1', action: 'minimize_all' }));

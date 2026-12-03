@@ -8,6 +8,7 @@ export const packageSchema = z
   .max(160);
 export const placeIdSchema = z.string().trim().regex(/^\d{0,20}$/);
 export const jobIdSchema = z.string().trim().regex(/^[A-Za-z0-9-]{0,64}$/);
+export const lockedTargetIdSchema = z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
 export const rejoinConfigSchema = z.object({
   enabled: z.boolean(),
@@ -88,8 +89,22 @@ export const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("login"), package: packageSchema }).strict(),
   z.object({ action: z.literal("fill_login"), package: packageSchema }).strict(),
   z.object({ action: z.literal("fill_login_all") }).strict(),
+  z.object({
+    action: z.literal("manage_locked"),
+    targetId: lockedTargetIdSchema.optional(),
+    force: z.boolean().optional(),
+  }).strict(),
   z.object({ action: z.literal("self_update") }).strict(),
 ]);
+
+export type LockedAccount = {
+  id: string;
+  username: string;
+  lastPackage: string;
+  lastLabel: string;
+  reason: string;
+  detectedAt: number;
+};
 
 export type RejoinConfig = z.infer<typeof rejoinConfigSchema>;
 export type Command = z.infer<typeof commandSchema>;
@@ -115,7 +130,7 @@ export type Profile = z.infer<typeof profileSchema> & {
   cookieStatus?: "valid" | "invalid" | "unverified";
   sqliteStatus?: "written" | "failed" | "none";
   appStatus?: "running" | "stopped";
-  loginStatus?: "unverified_ingame" | "logged_in" | "logged_out" | "manual_verification_required";
+  loginStatus?: "unverified_ingame" | "logged_in" | "logged_out" | "manual_verification_required" | "locked";
   healthState?: HealthState;
   healthMessage?: string;
   retryCount?: number;
@@ -164,6 +179,7 @@ export type Device = {
     };
     streamConnected?: boolean;
     profiles?: Record<string, Profile>;
+    lockedAccounts?: LockedAccount[];
     grid?: { rows: number; cols: number };
     freeform?: boolean;
     error?: string;

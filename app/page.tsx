@@ -23,6 +23,7 @@ import {
   LayoutDashboard,
   Link2,
   LoaderCircle,
+  Lock,
   LogOut,
   Minimize2,
   Monitor,
@@ -85,6 +86,7 @@ const actionNames: Record<string, string> = {
   login_all: "Nạp cookie và mở",
   fill_login: "Điền TK/MK đăng nhập",
   fill_login_all: "Điền TK/MK đăng nhập tất cả",
+  manage_locked: "Quản lý danh sách tài khoản bị khóa",
   self_update: "Tự cập nhật APK",
 };
 
@@ -176,6 +178,8 @@ export default function Dashboard() {
   const profiles = Object.values(current?.telemetry?.profiles ?? {}).sort((a, b) =>
     a.label.localeCompare(b.label, "vi", { numeric: true }),
   );
+  const lockedAccounts = [...(current?.telemetry?.lockedAccounts ?? [])].sort((a, b) => b.detectedAt - a.detectedAt);
+  const lockedUsernames = new Set(lockedAccounts.map(a => a.username.trim().toLowerCase()).filter(Boolean));
   const activeCount = profiles.filter(p => p.enabled).length || profiles.length;
   const smartGrid = suggestGrid(activeCount);
   const online = isOnline(current?.telemetry?.lastSeen);
@@ -1006,7 +1010,12 @@ export default function Dashboard() {
                 <div className="main-panel">
                   <div className="panel-tabs">
                     <button className={tab === "accounts" ? "chosen" : ""} onClick={() => setTab("accounts")}>
-                      Clone & Trạng thái <span>{profiles.length}</span>
+                      Clone &amp; Trạng thái <span>{profiles.length}</span>
+                      {lockedAccounts.length > 0 && (
+                        <span style={{ background: "#f2949433", color: "#f29494", marginLeft: 4 }}>
+                          Khóa: {lockedAccounts.length}
+                        </span>
+                      )}
                     </button>
                     <button className={tab === "rejoin" ? "chosen" : ""} onClick={() => setTab("rejoin")}>
                       Auto-Rejoin Loop
@@ -1094,6 +1103,8 @@ export default function Dashboard() {
                                 <div className="status-badges">
                                   {profile.loginStatus === "logged_in" || (profile.running && online && profile.inGameOnline === true) ? (
                                     <span className="status-pill green">Đã đăng nhập</span>
+                                  ) : profile.loginStatus === "locked" ? (
+                                    <span className="status-pill red">Tài khoản bị khóa</span>
                                   ) : profile.loginStatus === "logged_out" ? (
                                     <span className="status-pill red">Chưa đăng nhập</span>
                                   ) : profile.loginStatus === "manual_verification_required" ? (
@@ -1251,6 +1262,96 @@ export default function Dashboard() {
                           Chọn “Quét Clone” để nhận diện các bản clone đã cài trên máy Redfinger.
                         </div>
                       )}
+
+                      <div
+                        style={{
+                          marginTop: 18,
+                          padding: 14,
+                          borderRadius: 10,
+                          border: lockedAccounts.length > 0 ? "1px solid #f2949455" : "1px solid var(--border)",
+                          background: lockedAccounts.length > 0 ? "rgba(242, 148, 148, 0.05)" : "rgba(255,255,255,0.015)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            marginBottom: lockedAccounts.length > 0 ? 12 : 6,
+                          }}
+                        >
+                          <div>
+                            <h3 style={{ display: "flex", alignItems: "center", gap: 8, margin: 0, fontSize: 14 }}>
+                              <Lock size={15} color={lockedAccounts.length > 0 ? "#f29494" : "#8a96a8"} />
+                              Tài khoản bị khóa / Ban (Đã đăng xuất &amp; chặn login lại)
+                              <span
+                                className={`status-pill ${lockedAccounts.length > 0 ? "red" : "gray"}`}
+                                style={{ fontSize: 11 }}
+                              >
+                                {lockedAccounts.length}
+                              </span>
+                            </h3>
+                            <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8a96a8" }}>
+                              Acc bị khóa / đình chỉ sẽ bị đăng xuất, xóa cookie khỏi clone và chuyển vào đây để không
+                              tự login lại nữa.
+                            </p>
+                          </div>
+                          {lockedAccounts.length > 0 && (
+                            <button
+                              className="row-action"
+                              style={{ color: "#f29494", borderColor: "#f2949444" }}
+                              disabled={blocked}
+                              onClick={() => issue({ action: "manage_locked", force: true })}
+                              title="Xóa toàn bộ danh sách để cho phép nhập/đăng nhập lại các tài khoản này"
+                            >
+                              <Trash2 size={13} /> Xóa danh sách khóa
+                            </button>
+                          )}
+                        </div>
+
+                        {lockedAccounts.length > 0 && (
+                          <div className="account-list" style={{ gap: 8 }}>
+                            {lockedAccounts.map(acc => (
+                              <div
+                                key={acc.id}
+                                className="account-row"
+                                style={{ borderColor: "#f2949433", background: "rgba(18, 22, 31, 0.72)" }}
+                              >
+                                <div
+                                  className="noka-icon"
+                                  style={{ background: "#f2949422", color: "#f29494", borderColor: "#f2949444" }}
+                                >
+                                  <Lock size={15} />
+                                </div>
+                                <div className="account-info">
+                                  <b>{acc.username || "(Chưa rõ tên tài khoản)"}</b>
+                                  <span>
+                                    Từ clone: <strong>{acc.lastLabel || acc.lastPackage}</strong> ({acc.lastPackage}) ·{" "}
+                                    {new Date(acc.detectedAt).toLocaleString("vi-VN")}
+                                  </span>
+                                  <div className="status-badges">
+                                    <span className="status-pill red">Đã khóa · Đã đăng xuất</span>
+                                    <span className="status-pill gray">Chặn login lại</span>
+                                  </div>
+                                  <small style={{ color: "#f29494" }}>{acc.reason}</small>
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <button
+                                    className="row-action"
+                                    disabled={blocked}
+                                    onClick={() => issue({ action: "manage_locked", targetId: acc.id })}
+                                    title="Gỡ tài khoản này khỏi danh sách chặn để cho phép nhập/đăng nhập lại"
+                                  >
+                                    <RotateCcw size={13} /> Gỡ chặn
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
 
                       <div className="panel-footer">
                         <ShieldCheck size={15} />
@@ -2000,6 +2101,11 @@ export default function Dashboard() {
               };
 
               try {
+                if (username && lockedUsernames.has(username.toLowerCase())) {
+                  throw new Error(
+                    `Tài khoản "${username}" đang nằm trong danh sách bị khóa. Hãy bấm "Gỡ chặn" trước nếu muốn đăng nhập lại.`,
+                  );
+                }
                 await send({ action: "profile", profile: profileUpdate });
                 if (cookie || password) {
                   if (!username) throw new Error("Cần nhập tên tài khoản Roblox khi lưu mật khẩu hoặc cookie.");
@@ -2192,6 +2298,14 @@ export default function Dashboard() {
                     cookie: item.cookie,
                   };
                 });
+                const blockedNames = records
+                  .filter(r => lockedUsernames.has(r.username.trim().toLowerCase()))
+                  .map(r => r.username);
+                if (blockedNames.length > 0) {
+                  throw new Error(
+                    `Tài khoản đang bị khóa (${blockedNames.join(", ")}) nên bị chặn nhập/login lại. Gỡ chặn khỏi danh sách khóa nếu muốn dùng lại.`,
+                  );
+                }
                 if (!current?.telemetry?.publicKey) throw new Error("Máy chưa gửi khóa public key.");
                 const sealed = await sealAccounts(current.telemetry.publicKey, records);
                 await send({ action: "set_accounts", sealed });

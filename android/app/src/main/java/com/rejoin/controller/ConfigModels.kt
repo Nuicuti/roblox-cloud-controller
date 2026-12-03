@@ -363,3 +363,50 @@ data class AccountRecord(
     val password: String,
     val cookie: String,
 )
+
+data class LockedAccountRecord(
+    val id: String,
+    val username: String,
+    val cookieHash: String,
+    val lastPackage: String,
+    val lastLabel: String,
+    val reason: String,
+    val detectedAt: Long,
+) {
+    fun toJson(includeHash: Boolean = true): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("username", username)
+        if (includeHash && cookieHash.isNotEmpty()) put("cookieHash", cookieHash)
+        put("lastPackage", lastPackage)
+        put("lastLabel", lastLabel)
+        put("reason", reason)
+        put("detectedAt", detectedAt)
+    }
+
+    companion object {
+        fun computeId(username: String, cookieHash: String, fallback: String): String {
+            val userKey = username.trim().lowercase()
+            return when {
+                userKey.isNotEmpty() -> "u_${ConfigLimits.sha256Prefix16(userKey)}"
+                cookieHash.isNotEmpty() -> "c_${cookieHash.take(16)}"
+                else -> "k_${ConfigLimits.sha256Prefix16(fallback)}"
+            }
+        }
+
+        fun fromJson(obj: JSONObject): LockedAccountRecord {
+            val username = obj.optString("username", "").trim()
+            val cookieHash = obj.optString("cookieHash", "").trim()
+            val lastPkg = obj.optString("lastPackage", "").trim()
+            val rawId = obj.optString("id", "").trim()
+            return LockedAccountRecord(
+                id = rawId.ifEmpty { computeId(username, cookieHash, lastPkg) },
+                username = username,
+                cookieHash = cookieHash,
+                lastPackage = lastPkg,
+                lastLabel = obj.optString("lastLabel", lastPkg),
+                reason = obj.optString("reason", "Tài khoản bị khóa / đình chỉ trên Roblox."),
+                detectedAt = obj.optLong("detectedAt", System.currentTimeMillis()),
+            )
+        }
+    }
+}

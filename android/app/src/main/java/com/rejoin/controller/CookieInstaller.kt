@@ -10,13 +10,21 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object CookieInstaller {
+    class LockedAccountException(val reason: String, val username: String = "") : AgentException(reason)
+
     data class InstallResult(val cookieStatus: String, val message: String)
+    data class AccountCheckResult(
+        val status: String,
+        val username: String = "",
+        val reason: String = "",
+    )
     data class SqliteCookieProbe(
         val supported: Boolean = true,
         val hasDb: Boolean = false,
         val cookieValue: String = "",
         val cookieStatus: String = "unverified",
         val username: String = "",
+        val lockReason: String = "",
     )
 
     data class SqliteColumnSpec(
@@ -124,10 +132,79 @@ object CookieInstaller {
         return result
     }
 
-    fun validateCookieWithRoblox(rawCookie: String): Pair<String, String> {
-        val cookie = rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
-        if (cookie.isEmpty()) return "invalid" to ""
+    private fun optCleanString(obj: JSONObject, key: String): String {
+        if (obj.isNull(key)) return ""
+        val value = obj.optString(key, "").trim()
+        return if (value.equals("null", ignoreCase = true)) "" else value
+    }
+
+    internal fun parseNotApprovedReason(body: String): String? {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty() || trimmed == "{}" || trimmed == "null") return null
         return try {
+            val obj = JSONObject(trimmed)
+            val punishmentId = obj.optLong("punishmentId", 0L)
+            val pType = optCleanString(obj, "punishmentTypeDescription")
+            val msg = optCleanString(obj, "messageToUser")
+            val reason = optCleanString(obj, "reason")
+            val hasPunishment = punishmentId > 0L || pType.isNotEmpty() || msg.isNotEmpty() || reason.isNotEmpty()
+            if (!hasPunishment) return null
+            // Note: warn screens can usually be reactivated; explicit ban/delete/suspend/lock/other moderation types quarantine the account.
+            if (pType.equals("Warn", ignoreCase = true)) return null
+            val parts = listOf(pType, reason, msg).filter { it.isNotEmpty() }
+            if (parts.isEmpty()) "Tài khoản đang bị Roblox kiểm duyệt (Not Approved)" else "Roblox: ${parts.joinToString(" · ").take(180)}"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseAuthenticatedErrorLockReason(code: Int, body: String): String? {
+        if (code != 403 && code != 400) return null
+        val lower = body.lowercase()
+        val markers = listOf(
+            "moderated",
+            "accountdeleted",
+            "account deleted",
+            "account terminated",
+            "account has been locked",
+            "account locked",
+            "banned",
+            "suspended",
+            "not-approved",
+        )
+        if (!markers.any { it in lower }) return null
+        return try {
+            val obj = JSONObject(body)
+            val firstMsg = obj.optJSONArray("errors")?.optJSONObject(0)?.let { optCleanString(it, "message") }.orEmpty()
+            if (firstMsg.isNotEmpty()) "Roblox: $firstMsg" else "Roblox: Tài khoản bị khóa / đình chỉ (HTTP $code)"
+        } catch (_: Exception) {
+            "Roblox: Tài khoản bị khóa / đình chỉ (HTTP $code)"
+        }
+    }
+
+    internal fun parseUserBannedFlag(body: String): Boolean {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            JSONObject(trimmed).optBoolean("isBanned", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readHttpBody(conn: HttpURLConnection, isError: Boolean = false): String = try {
+        val stream = if (isError) conn.errorStream ?: conn.inputStream else conn.inputStream
+        stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+
+    fun checkAccountWithRoblox(rawCookie: String): AccountCheckResult {
+        val cookie = rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
+        if (cookie.isEmpty()) return AccountCheckResult("invalid", "", "Cookie trống.")
+        var detectedUser = ""
+        var userId = 0L
+        try {
             val conn = (URL("https://users.roblox.com/v1/users/authenticated").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 7000
@@ -136,22 +213,104 @@ object CookieInstaller {
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
                 setRequestProperty("Accept", "application/json, text/plain, */*")
             }
+            val code: Int
+            val body: String
             try {
-                when (conn.responseCode) {
-                    200 -> {
-                        val obj = JSONObject(conn.inputStream.bufferedReader().readText())
-                        val name = obj.optString("name", "").trim()
-                        if (name.isNotEmpty()) "valid" to name else "valid" to ""
-                    }
-                    401 -> "invalid" to ""
-                    else -> "unverified" to ""
-                }
+                code = conn.responseCode
+                body = readHttpBody(conn, isError = code !in 200..299)
             } finally {
                 conn.disconnect()
             }
+            when (code) {
+                200 -> {
+                    val obj = JSONObject(body)
+                    userId = obj.optLong("id", 0L)
+                    detectedUser = optCleanString(obj, "name")
+                }
+                401 -> return AccountCheckResult("invalid", "", "Roblox xác nhận cookie đã hết hạn (HTTP 401).")
+                else -> {
+                    parseAuthenticatedErrorLockReason(code, body)?.let { lockReason ->
+                        return AccountCheckResult("locked", detectedUser, lockReason)
+                    }
+                    return AccountCheckResult("unverified")
+                }
+            }
         } catch (_: Exception) {
-            "unverified" to ""
+            return AccountCheckResult("unverified")
         }
+
+        // Check live moderation / not-approved punishment payload for this authenticated cookie.
+        try {
+            val modConn = (URL("https://usermoderation.roblox.com/v1/not-approved").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7000
+                readTimeout = 7000
+                setRequestProperty("Cookie", ".ROBLOSECURITY=$cookie")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+                setRequestProperty("Accept", "application/json, text/plain, */*")
+            }
+            try {
+                if (modConn.responseCode == 200) {
+                    parseNotApprovedReason(readHttpBody(modConn))?.let { reason ->
+                        return AccountCheckResult("locked", detectedUser, reason)
+                    }
+                }
+            } finally {
+                modConn.disconnect()
+            }
+        } catch (_: Exception) {
+        }
+
+        // Double-check public user profile isBanned flag when userId is available.
+        if (userId > 0L) {
+            try {
+                val uConn = (URL("https://users.roblox.com/v1/users/$userId").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                }
+                try {
+                    if (uConn.responseCode == 200 && parseUserBannedFlag(readHttpBody(uConn))) {
+                        val who = detectedUser.ifEmpty { userId.toString() }
+                        return AccountCheckResult("locked", detectedUser, "Roblox: Tài khoản $who đang bị khóa / cấm (isBanned=true)")
+                    }
+                } finally {
+                    uConn.disconnect()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return AccountCheckResult("valid", detectedUser)
+    }
+
+    fun validateCookieWithRoblox(rawCookie: String): Pair<String, String> {
+        val res = checkAccountWithRoblox(rawCookie)
+        return res.status to res.username
+    }
+
+    fun clearCookies(pkg: String): Boolean {
+        if (!ConfigLimits.isAllowedPackage(pkg)) return false
+        RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 5)
+        val targets = buildList {
+            for (base in candidatePaths(pkg)) {
+                add(base)
+                add("$base-wal")
+                add("$base-shm")
+                add("$base-journal")
+                add("$base.noka-backup")
+            }
+            add("/data/user/0/$pkg/app_webview/Cookies")
+            add("/data/user/0/$pkg/app_webview/Cookies-wal")
+            add("/data/user/0/$pkg/app_webview/Cookies-shm")
+            add("/data/user/0/$pkg/app_webview/Cookies-journal")
+        }.distinct()
+        val rmFiles = targets.joinToString(" ") { RootShell.quote(it) }
+        // pkg is validated strictly against ConfigLimits.PACKAGE_REGEX above.
+        val safeCmd = "rm -f $rmFiles /data/data/$pkg/shared_prefs/RBX_LOGIN* /data/user/0/$pkg/shared_prefs/RBX_LOGIN* 2>/dev/null || true"
+        return RootShell.runRaw(safeCmd, check = false, timeoutSec = 6).exitCode == 0
     }
 
     private fun resolvePkgUidGid(context: Context, pkg: String, remotePath: String): String {
@@ -248,13 +407,14 @@ object CookieInstaller {
             if (extracted.isEmpty()) {
                 return SqliteCookieProbe(supported = true, hasDb = true, cookieValue = "", cookieStatus = "none")
             }
-            val (status, detectedUser) = if (verifyRemote) validateCookieWithRoblox(extracted) else ("unverified" to "")
+            val check = if (verifyRemote) checkAccountWithRoblox(extracted) else AccountCheckResult("unverified")
             return SqliteCookieProbe(
                 supported = true,
                 hasDb = true,
                 cookieValue = extracted,
-                cookieStatus = status,
-                username = detectedUser,
+                cookieStatus = check.status,
+                username = check.username,
+                lockReason = check.reason,
             )
         } catch (_: Exception) {
             return SqliteCookieProbe(supported = true, hasDb = true, cookieValue = "", cookieStatus = "unverified")
@@ -270,11 +430,18 @@ object CookieInstaller {
             throw AgentException("Cookie chứa ký tự xuống dòng không hợp lệ.")
         }
 
-        val (cookieStatus, detectedUser) = validateCookieWithRoblox(cookie)
-        if (cookieStatus == "invalid") {
+        val check = checkAccountWithRoblox(cookie)
+        if (check.status == "locked") {
+            throw LockedAccountException(
+                reason = check.reason.ifEmpty { "Tài khoản bị khóa / đình chỉ trên Roblox." },
+                username = check.username.ifEmpty { account.username },
+            )
+        }
+        if (check.status == "invalid") {
             throw AgentException("Roblox xác nhận cookie đã hết hạn hoặc không hợp lệ (HTTP 401).")
         }
-        val actualUser = detectedUser.ifEmpty { account.username }
+        val cookieStatus = check.status
+        val actualUser = check.username.ifEmpty { account.username }
 
         val pkg = account.packageName
         if (!ConfigLimits.isAllowedPackage(pkg)) throw AgentException("Package không hợp lệ.")

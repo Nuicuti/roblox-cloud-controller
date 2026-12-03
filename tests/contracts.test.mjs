@@ -34,6 +34,8 @@ test('accepts rejoin config, rejoin commands, and global roblox / 6 clones', () 
   assert.equal(commandSchema.parse({ action: 'trim_ram', force: true, enabled: false }).force, true);
   assert.equal(commandSchema.parse({ action: 'status', force: true }).force, true);
   assert.equal(commandSchema.parse({ action: 'optimize_ram', fpsCap: 15, lowGraphics: true }).fpsCap, 15);
+  assert.equal(commandSchema.parse({ action: 'manage_locked', targetId: 'u_0123456789abcdef' }).targetId, 'u_0123456789abcdef');
+  assert.equal(commandSchema.parse({ action: 'manage_locked', force: true }).force, true);
   assert.equal(commandSchema.parse({ action: 'self_update' }).action, 'self_update');
 });
 
@@ -64,6 +66,7 @@ test('cannot submit remote shell or an arbitrary app package', () => {
     { action: 'shell', command: 'id' },
     { action: 'open', package: 'com.android.settings' },
     { action: 'close', package: 'free.nokaA;id' },
+    { action: 'manage_locked', targetId: '../bad' },
     { action: 'grid', rows: 0, cols: 2, gap: 6, top: 0, bottom: 0 },
     { action: 'set_watch', enabled: 'true' },
     { action: 'scan', extra: 'unknown' },

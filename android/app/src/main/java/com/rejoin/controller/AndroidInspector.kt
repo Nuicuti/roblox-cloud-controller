@@ -427,6 +427,58 @@ object AndroidInspector {
         return uiXml.contains("""package="$pkg"""")
     }
 
+    fun detectLockedReason(texts: Collection<String>): String? {
+        if (texts.isEmpty()) return null
+        val joined = texts.joinToString(" | ").lowercase()
+        val directMarkers = listOf(
+            "account deleted" to "Roblox: Account Deleted",
+            "account terminated" to "Roblox: Account Terminated",
+            "account has been terminated" to "Roblox: Tài khoản đã bị chấm dứt",
+            "account has been deleted" to "Roblox: Tài khoản đã bị xóa",
+            "account has been suspended" to "Roblox: Tài khoản đã bị đình chỉ",
+            "account suspended" to "Roblox: Account Suspended",
+            "account has been permanently" to "Roblox: Tài khoản bị khóa vĩnh viễn",
+            "account has been locked" to "Roblox: Account Locked",
+            "your account is locked" to "Roblox: Tài khoản đã bị khóa",
+            "account is locked" to "Roblox: Tài khoản đã bị khóa",
+            "account locked" to "Roblox: Account Locked",
+            "account disabled" to "Roblox: Account Disabled",
+            "account is disabled" to "Roblox: Tài khoản bị vô hiệu hóa",
+            "your account has been disabled" to "Roblox: Tài khoản đã bị vô hiệu hóa",
+            "your account has been banned" to "Roblox: Tài khoản đã bị cấm",
+            "account has been banned" to "Roblox: Tài khoản đã bị cấm",
+            "permanently banned" to "Roblox: Bị cấm vĩnh viễn",
+            "your account has been moderated" to "Roblox: Tài khoản bị kiểm duyệt / khóa",
+            "tài khoản đã bị xóa" to "Roblox: Tài khoản đã bị xóa",
+            "tài khoản bị xóa" to "Roblox: Tài khoản bị xóa",
+            "tài khoản đã bị khóa" to "Roblox: Tài khoản đã bị khóa",
+            "tài khoản bị khóa" to "Roblox: Tài khoản bị khóa",
+            "tài khoản đã bị đình chỉ" to "Roblox: Tài khoản bị đình chỉ",
+            "tài khoản bị đình chỉ" to "Roblox: Tài khoản bị đình chỉ",
+            "tài khoản đã bị cấm" to "Roblox: Tài khoản đã bị cấm",
+            "tài khoản bị cấm" to "Roblox: Tài khoản bị cấm",
+            "tài khoản đã bị chấm dứt" to "Roblox: Tài khoản đã bị chấm dứt",
+            "tài khoản đã bị vô hiệu hóa" to "Roblox: Tài khoản bị vô hiệu hóa",
+        )
+        directMarkers.firstOrNull { it.first in joined }?.let { return it.second }
+
+        val banDurationMatch = Regex("""\b(banned for \d+\s*(?:day|days|hour|hours|month|months|year|years)|bị cấm\s+\d+\s*(?:ngày|giờ|tháng|năm)|bị đình chỉ\s+\d+\s*(?:ngày|giờ|tháng|năm))\b""")
+            .find(joined)
+        if (banDurationMatch != null) {
+            return "Roblox: ${banDurationMatch.value}"
+        }
+
+        val hasModNote = listOf("moderator note", "ghi chú của người điều hành", "ghi chú kiểm duyệt").any { it in joined }
+        val hasModContext = listOf(
+            "log out", "đăng xuất", "offensive item", "mục vi phạm",
+            "banned", "deleted", "suspended", "bị cấm", "bị xóa",
+        ).any { it in joined }
+        if (hasModNote && hasModContext) {
+            return "Roblox: Tài khoản bị kiểm duyệt / khóa (Moderator Note)"
+        }
+        return null
+    }
+
     fun inspectActivityAuthOrAnr(tasksText: String?, windowsText: String?, pkg: String): String {
         if (!windowsText.isNullOrEmpty()) {
             val anr = Regex("""Application Not Responding:\s*${Regex.escape(pkg)}\b""", RegexOption.IGNORE_CASE)
@@ -435,6 +487,9 @@ object AndroidInspector {
         if (!tasksText.isNullOrEmpty()) {
             val actRe = Regex("""\bHist\s+#0:\s+ActivityRecord\{[^\n]*\bu0\s+${Regex.escape(pkg)}/([^\s}]+)""")
             val act = actRe.find(tasksText)?.groupValues?.get(1)?.lowercase() ?: ""
+            if (listOf("not-approved", "notapproved").any { it in act }) {
+                return "locked"
+            }
             if (listOf("arkose", "funcaptcha", "captcha", "twostep", "challenge").any { it in act }) {
                 return "auth_required"
             }
@@ -450,6 +505,7 @@ object AndroidInspector {
             return "disconnected"
         }
         if (pkgTexts.isEmpty()) return "unknown"
+        if (detectLockedReason(pkgTexts) != null) return "locked"
         val joined = pkgTexts.joinToString(" | ").lowercase()
 
         val authMarkers = listOf(
@@ -948,6 +1004,7 @@ interface AndroidDevice {
     fun probeCookieDb(pkg: String, verifyRemote: Boolean = false): CookieInstaller.SqliteCookieProbe =
         CookieInstaller.SqliteCookieProbe(supported = false)
     fun quickCookieDbPresence(pkgs: Collection<String>): Map<String, Boolean> = emptyMap()
+    fun clearPackageCookies(pkg: String): Boolean = false
     fun memoryInfo(): SystemMemInfo? = null
     fun processRssMb(pkgs: Collection<String>): Map<String, Int> = emptyMap()
     fun clearPackageCache(pkg: String) {}
@@ -1043,6 +1100,9 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
 
     override fun quickCookieDbPresence(pkgs: Collection<String>): Map<String, Boolean> =
         CookieInstaller.quickCookieDbPresence(pkgs)
+
+    override fun clearPackageCookies(pkg: String): Boolean =
+        CookieInstaller.clearCookies(pkg)
 
     override fun memoryInfo(): SystemMemInfo? {
         var totalHint = 0

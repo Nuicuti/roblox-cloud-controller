@@ -28,6 +28,7 @@ data class LoginFields(
     val landingLoginButton: UiNode?,
     val authChallenge: String?,
     val alreadyLoggedIn: Boolean,
+    val lockedReason: String? = null,
 )
 
 data class FillLoginResult(
@@ -91,8 +92,11 @@ object LoginAutomator {
     }
 
     fun analyzeScreen(nodes: List<UiNode>): LoginFields {
-        val allLower = nodes.flatMap { listOf(it.text, it.desc, it.hint) }
-            .filter { it.isNotEmpty() }
+        val rawTexts = nodes.flatMap { listOf(it.text, it.desc, it.hint) }.filter { it.isNotEmpty() }
+        AndroidInspector.detectLockedReason(rawTexts)?.let { reason ->
+            return LoginFields(null, null, null, null, authChallenge = null, alreadyLoggedIn = false, lockedReason = reason)
+        }
+        val allLower = rawTexts
             .joinToString(" | ")
             .lowercase()
 
@@ -181,6 +185,9 @@ object LoginAutomator {
 
         var nodes = readPackageNodes(android, pkg)
         var screen = analyzeScreen(nodes)
+        screen.lockedReason?.let { reason ->
+            return FillLoginResult("locked", reason)
+        }
         screen.authChallenge?.let {
             return FillLoginResult("auth_required", "Gặp màn hình xác minh ($it) — tạm dừng để bạn xử lý thủ công.")
         }
@@ -194,6 +201,9 @@ object LoginAutomator {
             Thread.sleep(1800)
             nodes = readPackageNodes(android, pkg)
             screen = analyzeScreen(nodes)
+            screen.lockedReason?.let { reason ->
+                return FillLoginResult("locked", reason)
+            }
             screen.authChallenge?.let {
                 return FillLoginResult("auth_required", "Gặp màn hình xác minh ($it) — tạm dừng để bạn xử lý thủ công.")
             }
@@ -225,6 +235,9 @@ object LoginAutomator {
 
         val postNodes = readPackageNodes(android, pkg)
         val post = analyzeScreen(postNodes)
+        post.lockedReason?.let { reason ->
+            return FillLoginResult("locked", reason)
+        }
         if (post.authChallenge != null) {
             return FillLoginResult(
                 "auth_required",

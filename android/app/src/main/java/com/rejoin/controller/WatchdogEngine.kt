@@ -1,5 +1,6 @@
 package com.rejoin.controller
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
@@ -37,6 +38,10 @@ data class DeferredLaunch(
     val fromQueue: Boolean,
     val leaveTap: Pair<Int, Int>? = null,
     val rawKey: String = "",
+)
+
+data class PendingQuarantine(
+    val pkg: String,
 )
 
 data class TelemetryInputs(
@@ -106,6 +111,7 @@ class WatchdogEngine(
     val excludedPackages = linkedSetOf<String>()
     val accounts = linkedMapOf<String, AccountRecord>()
     val slotAccounts = linkedMapOf<Int, AccountRecord>()
+    val lockedAccounts = linkedMapOf<String, LockedAccountRecord>()
     val journal = linkedMapOf<String, JSONObject>()
     val health = linkedMapOf<String, HealthTracker>()
     val launchQueue = ArrayDeque<QueuedLaunch>()
@@ -192,26 +198,39 @@ class WatchdogEngine(
         if (!accountsFile.exists()) return
         try {
             val obj = JSONObject(accountsFile.readText())
+            obj.optJSONObject("_locked")?.let { lockedObj ->
+                for (id in lockedObj.keys()) {
+                    val r = lockedObj.optJSONObject(id) ?: continue
+                    val rec = LockedAccountRecord.fromJson(r)
+                    lockedAccounts[rec.id] = rec
+                }
+            }
             for (pkg in obj.keys()) {
-                if (pkg == "_slots") continue
+                if (pkg == "_slots" || pkg == "_locked") continue
                 val r = obj.getJSONObject(pkg)
-                accounts[pkg] = AccountRecord(
+                val acc = AccountRecord(
                     packageName = r.getString("package"),
                     username = r.getString("username"),
                     password = r.optString("password", ""),
                     cookie = r.optString("cookie", ""),
                 )
+                if (findLockedMatch(acc.username, acc.cookie) == null) {
+                    accounts[pkg] = acc
+                }
             }
             obj.optJSONObject("_slots")?.let { slotsObj ->
                 for (slotKey in slotsObj.keys()) {
                     val slotNum = slotKey.toIntOrNull() ?: continue
                     val r = slotsObj.optJSONObject(slotKey) ?: continue
-                    slotAccounts[slotNum] = AccountRecord(
+                    val acc = AccountRecord(
                         packageName = r.optString("package", ""),
                         username = r.optString("username", ""),
                         password = r.optString("password", ""),
                         cookie = r.optString("cookie", ""),
                     )
+                    if (findLockedMatch(acc.username, acc.cookie) == null) {
+                        slotAccounts[slotNum] = acc
+                    }
                 }
             }
             for ((pkg, p) in profiles) {
@@ -247,10 +266,129 @@ class WatchdogEngine(
             }
             obj.put("_slots", slotsObj)
         }
+        if (lockedAccounts.isNotEmpty()) {
+            val lockedObj = JSONObject()
+            lockedAccounts.forEach { (id, rec) ->
+                lockedObj.put(id, rec.toJson(includeHash = true))
+            }
+            obj.put("_locked", lockedObj)
+        }
         atomicWrite(accountsFile, obj.toString())
     }
 
+    private fun normalizeCookie(raw: String): String =
+        raw.trim().removePrefix(".ROBLOSECURITY=").trim()
+
+    private fun cookieHashFor(raw: String): String {
+        val clean = normalizeCookie(raw)
+        return if (clean.isEmpty()) "" else ConfigLimits.sha256Prefix16(clean)
+    }
+
+    private fun findLockedMatch(username: String, rawCookie: String): LockedAccountRecord? {
+        if (lockedAccounts.isEmpty()) return null
+        val cleanUser = username.trim()
+        val cHash = cookieHashFor(rawCookie)
+        if (cleanUser.isEmpty() && cHash.isEmpty()) return null
+        return lockedAccounts.values.firstOrNull { rec ->
+            (cleanUser.isNotEmpty() && rec.username.equals(cleanUser, ignoreCase = true)) ||
+                (cHash.isNotEmpty() && rec.cookieHash == cHash)
+        }
+    }
+
+    private fun recordMatchesLock(rec: AccountRecord, targetUser: String, targetHash: String): Boolean {
+        val u = rec.username.trim()
+        val h = cookieHashFor(rec.cookie)
+        return (targetUser.isNotEmpty() && u.equals(targetUser, ignoreCase = true)) ||
+            (targetHash.isNotEmpty() && h == targetHash)
+    }
+
+    private fun quarantineLockedStateOnlyLocked(
+        p: CloneProfile,
+        acc: AccountRecord?,
+        detectedUsername: String,
+        reason: String,
+    ): LockedAccountRecord {
+        val finalUser = detectedUsername.trim()
+            .ifEmpty { acc?.username.orEmpty().trim() }
+            .ifEmpty { p.username.trim() }
+        val rawCookie = acc?.cookie.orEmpty()
+            .ifEmpty { accounts[p.packageName]?.cookie.orEmpty() }
+            .ifEmpty { slotAccounts[p.slot]?.cookie.orEmpty() }
+        val cHash = cookieHashFor(rawCookie)
+        val existing = findLockedMatch(finalUser, rawCookie)
+        val finalId = existing?.id ?: LockedAccountRecord.computeId(finalUser, cHash, p.packageName)
+        val mergedUser = finalUser.ifEmpty { existing?.username.orEmpty() }
+        val mergedHash = cHash.ifEmpty { existing?.cookieHash.orEmpty() }
+        val cleanReason = reason.trim().ifEmpty { existing?.reason.orEmpty().ifEmpty { "Tài khoản bị khóa / đình chỉ trên Roblox." } }
+        val lockedRec = LockedAccountRecord(
+            id = finalId,
+            username = mergedUser,
+            cookieHash = mergedHash,
+            lastPackage = p.packageName,
+            lastLabel = p.label,
+            reason = cleanReason,
+            detectedAt = System.currentTimeMillis(),
+        )
+        lockedAccounts[finalId] = lockedRec
+
+        accounts.remove(p.packageName)
+        val staleAccountKeys = accounts.entries
+            .filter { (_, a) -> recordMatchesLock(a, mergedUser, mergedHash) }
+            .map { it.key }
+        for (k in staleAccountKeys) accounts.remove(k)
+
+        val staleSlotKeys = slotAccounts.entries
+            .filter { (slot, a) ->
+                (slot == p.slot && a.packageName == p.packageName) || recordMatchesLock(a, mergedUser, mergedHash)
+            }
+            .map { it.key }
+        for (k in staleSlotKeys) slotAccounts.remove(k)
+
+        launchQueue.removeAll { it.packageName == p.packageName }
+        health.remove(p.packageName)
+
+        p.enabled = false
+        p.autoReopen = false
+        p.username = ""
+        p.cookieStatus = null
+        p.sqliteStatus = "none"
+        p.loginStatus = "logged_out"
+        p.healthState = "stopped"
+        p.retryCount = 0
+        val who = mergedUser.ifEmpty { p.label }
+        val msg = "Tài khoản $who bị khóa ($cleanReason) — đã tự đăng xuất & chuyển sang danh sách Tài khoản bị khóa."
+        p.loginMessage = msg
+        p.healthMessage = msg
+        p.error = msg
+        saveAccounts()
+        saveState()
+        return lockedRec
+    }
+
+    private fun executeQuarantineDeviceLogout(pkg: String) {
+        try {
+            android.close(pkg)
+        } catch (_: Exception) {
+        }
+        try {
+            android.clearPackageCookies(pkg)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun quarantineLockedProfile(
+        p: CloneProfile,
+        acc: AccountRecord?,
+        detectedUsername: String,
+        reason: String,
+    ): LockedAccountRecord {
+        val rec = quarantineLockedStateOnlyLocked(p, acc, detectedUsername, reason)
+        executeQuarantineDeviceLogout(p.packageName)
+        return rec
+    }
+
     private fun rememberAccountLocked(p: CloneProfile, rec: AccountRecord) {
+        if (findLockedMatch(rec.username, rec.cookie) != null) return
         accounts[p.packageName] = rec
         if (rec.cookie.isNotEmpty() || rec.password.isNotEmpty() || rec.username.isNotEmpty()) {
             slotAccounts[p.slot] = rec
@@ -262,9 +400,19 @@ class WatchdogEngine(
 
     private fun effectiveAccountFor(p: CloneProfile): AccountRecord? {
         val direct = accounts[p.packageName]
-        if (direct != null && direct.cookie.isNotEmpty()) return direct
+        if (direct != null) {
+            if (findLockedMatch(direct.username, direct.cookie) != null) {
+                accounts.remove(p.packageName)
+                return null
+            }
+            if (direct.cookie.isNotEmpty()) return direct
+        }
         val slotAcc = slotAccounts[p.slot]
         if (slotAcc != null && (slotAcc.cookie.isNotEmpty() || slotAcc.password.isNotEmpty())) {
+            if (findLockedMatch(slotAcc.username, slotAcc.cookie) != null) {
+                slotAccounts.remove(p.slot)
+                return null
+            }
             return AccountRecord(
                 packageName = p.packageName,
                 username = direct?.username?.ifEmpty { slotAcc.username } ?: slotAcc.username,
@@ -289,8 +437,41 @@ class WatchdogEngine(
         if (!probe.hasDb || probe.cookieValue.isEmpty()) {
             p.sqliteStatus = "none"
             p.loginStatus = "logged_out"
-            p.loginMessage = "Chưa đăng nhập trong kho SQLite của bản clone này."
+            if (p.error == null) {
+                p.loginMessage = "Chưa đăng nhập trong kho SQLite của bản clone này."
+            }
             return "logged_out"
+        }
+        val existingLock = findLockedMatch(probe.username.ifEmpty { p.username }, probe.cookieValue)
+        if (existingLock != null) {
+            val prev = accounts[p.packageName]
+            quarantineLockedProfile(
+                p = p,
+                acc = AccountRecord(
+                    packageName = p.packageName,
+                    username = probe.username.ifEmpty { prev?.username.orEmpty() }.ifEmpty { p.username },
+                    password = prev?.password.orEmpty(),
+                    cookie = probe.cookieValue,
+                ),
+                detectedUsername = probe.username,
+                reason = existingLock.reason,
+            )
+            return "locked"
+        }
+        if (probe.cookieStatus == "locked") {
+            val prev = accounts[p.packageName]
+            quarantineLockedProfile(
+                p = p,
+                acc = AccountRecord(
+                    packageName = p.packageName,
+                    username = probe.username.ifEmpty { prev?.username.orEmpty() }.ifEmpty { p.username },
+                    password = prev?.password.orEmpty(),
+                    cookie = probe.cookieValue,
+                ),
+                detectedUsername = probe.username,
+                reason = probe.lockReason.ifEmpty { "Tài khoản bị khóa / đình chỉ trên Roblox." },
+            )
+            return "locked"
         }
         if (probe.cookieStatus == "invalid") {
             p.sqliteStatus = "written"
@@ -525,7 +706,15 @@ class WatchdogEngine(
                 pkg.startsWith("com.roblox.client.") -> "Roblox ${pkg.removePrefix("com.roblox.client.")}"
                 else -> pkg
             }
-            val acc = accounts[pkg] ?: slotAccounts[slot]?.let {
+            val rawSlotAcc = slotAccounts[slot]?.let { sa ->
+                if (findLockedMatch(sa.username, sa.cookie) != null) {
+                    slotAccounts.remove(slot)
+                    null
+                } else {
+                    sa
+                }
+            }
+            val acc = accounts[pkg] ?: rawSlotAcc?.let {
                 AccountRecord(pkg, it.username, it.password, it.cookie).also { inherited -> accounts[pkg] = inherited }
             }
             val user = acc?.username ?: ""
@@ -534,8 +723,12 @@ class WatchdogEngine(
         for (p in profiles.values) {
             if (accounts[p.packageName] == null && slotAccounts[p.slot] != null) {
                 val sa = slotAccounts.getValue(p.slot)
-                accounts[p.packageName] = AccountRecord(p.packageName, sa.username, sa.password, sa.cookie)
-                if (p.username.isEmpty()) p.username = sa.username
+                if (findLockedMatch(sa.username, sa.cookie) != null) {
+                    slotAccounts.remove(p.slot)
+                } else {
+                    accounts[p.packageName] = AccountRecord(p.packageName, sa.username, sa.password, sa.cookie)
+                    if (p.username.isEmpty()) p.username = sa.username
+                }
             }
             syncProfileFromCookieDb(p, verifyRemote = false, extractIntoVault = true)
         }
@@ -699,6 +892,12 @@ class WatchdogEngine(
         leaveTap: Pair<Int, Int>? = null,
     ) {
         val profile = requireProfile(pkg)
+        val rawAcc = accounts[pkg]
+        val candidateUser = rawAcc?.username.orEmpty().ifEmpty { profile.username }
+        findLockedMatch(candidateUser, rawAcc?.cookie.orEmpty())?.let { locked ->
+            quarantineLockedProfile(profile, rawAcc, candidateUser, locked.reason)
+            throw AgentException("Tài khoản ${locked.username.ifEmpty { profile.label }} đang bị khóa (${locked.reason}) — đã đăng xuất và chặn đăng nhập lại.")
+        }
         profile.enabled = true
         profile.error = null
         profile.healthState = "booting"
@@ -754,7 +953,16 @@ class WatchdogEngine(
             "set_accounts" -> {
                 val records = crypto.decryptAccounts(command.getJSONObject("sealed"))
                 for (r in records) requireProfile(r.packageName)
+                val skippedLocked = mutableListOf<String>()
+                var savedCount = 0
                 for (r in records) {
+                    val lockedMatch = findLockedMatch(r.username, r.cookie)
+                    if (lockedMatch != null) {
+                        val name = r.username.ifEmpty { lockedMatch.username }.ifEmpty { r.packageName }
+                        skippedLocked.add(name)
+                        continue
+                    }
+                    val profile = profiles.getValue(r.packageName)
                     val prev = accounts[r.packageName]
                     val merged = AccountRecord(
                         packageName = r.packageName,
@@ -762,11 +970,32 @@ class WatchdogEngine(
                         password = r.password.ifEmpty { prev?.password.orEmpty() },
                         cookie = r.cookie.ifEmpty { prev?.cookie.orEmpty() },
                     )
-                    rememberAccountLocked(profiles.getValue(r.packageName), merged)
+                    rememberAccountLocked(profile, merged)
+                    if (profile.error?.contains("bị khóa") == true) {
+                        profile.error = null
+                        profile.healthMessage = null
+                        profile.enabled = true
+                        profile.autoReopen = true
+                    }
+                    if (merged.cookie.isNotEmpty()) {
+                        profile.cookieStatus = "unverified"
+                    }
+                    health.remove(r.packageName)
+                    profile.loginMessage = "Đã lưu tài khoản ${merged.username.ifEmpty { profile.label }} trên máy."
+                    savedCount++
+                }
+                if (savedCount == 0 && skippedLocked.isNotEmpty()) {
+                    throw AgentException(
+                        "Tài khoản đang nằm trong danh sách bị khóa (${skippedLocked.joinToString(", ")}), không cho phép nhập/đăng nhập lại. Hãy gỡ khỏi danh sách khóa nếu muốn dùng lại.",
+                    )
                 }
                 saveAccounts()
                 saveState()
-                "Đã lưu ${records.size} tài khoản riêng trên máy."
+                if (skippedLocked.isNotEmpty()) {
+                    "Đã lưu $savedCount tài khoản; đã bỏ qua ${skippedLocked.size} tài khoản đang bị khóa (${skippedLocked.joinToString(", ")})."
+                } else {
+                    "Đã lưu $savedCount tài khoản riêng trên máy."
+                }
             }
             "profile" -> {
                 val item = command.getJSONObject("profile")
@@ -1197,6 +1426,12 @@ class WatchdogEngine(
             "login" -> {
                 val pkg = command.getString("package")
                 val p = requireProfile(pkg)
+                accounts[pkg]?.let { rawAcc ->
+                    findLockedMatch(rawAcc.username, rawAcc.cookie)?.let { locked ->
+                        quarantineLockedProfile(p, rawAcc, rawAcc.username, locked.reason)
+                        throw AgentException("Tài khoản ${locked.username.ifEmpty { p.label }} đã bị khóa (${locked.reason}) — đã đăng xuất và chặn đăng nhập lại.")
+                    }
+                }
                 val acc = effectiveAccountFor(p) ?: throw AgentException("${p.label} chưa gán tài khoản.")
                 if (acc.cookie.isEmpty()) throw AgentException("${p.label} chưa lưu cookie trong kho hoặc SQLite.")
                 rememberAccountLocked(p, acc)
@@ -1204,6 +1439,10 @@ class WatchdogEngine(
                 p.autoReopen = true
                 val msg = try {
                     applyCookieForProfile(p, acc)
+                } catch (e: CookieInstaller.LockedAccountException) {
+                    val rec = quarantineLockedProfile(p, acc, e.username, e.reason)
+                    val who = rec.username.ifEmpty { p.label }
+                    return "${p.label}: Phát hiện tài khoản $who bị khóa (${rec.reason}) — đã đăng xuất & đưa vào danh sách Tài khoản bị khóa."
                 } catch (e: Exception) {
                     saveState()
                     throw AgentException(e.message ?: "Lỗi nạp cookie")
@@ -1215,17 +1454,34 @@ class WatchdogEngine(
             "login_all" -> {
                 val cfg = effectiveConfig()
                 val messages = mutableListOf<String>()
-                var failed = false
+                var nonLockFailed = false
+                var succeededCount = 0
+                var lockedCount = 0
                 for (p in profiles.values.sortedBy { it.slot }) {
+                    val rawAcc = accounts[p.packageName]
+                    if (rawAcc != null) {
+                        val locked = findLockedMatch(rawAcc.username, rawAcc.cookie)
+                        if (locked != null) {
+                            quarantineLockedProfile(p, rawAcc, rawAcc.username, locked.reason)
+                            lockedCount++
+                            messages.add("${p.label}: bỏ qua & đăng xuất (${locked.username.ifEmpty { "acc" }} đã bị khóa)")
+                            continue
+                        }
+                    }
                     val acc = effectiveAccountFor(p) ?: continue
                     if (!p.enabled || acc.cookie.isEmpty()) continue
                     rememberAccountLocked(p, acc)
                     try {
                         val msg = applyCookieForProfile(p, acc)
                         enqueueLaunch(p.packageName, forceStop = true)
+                        succeededCount++
                         messages.add("${p.label}: $msg")
+                    } catch (e: CookieInstaller.LockedAccountException) {
+                        val rec = quarantineLockedProfile(p, acc, e.username, e.reason)
+                        lockedCount++
+                        messages.add("${p.label}: phát hiện khóa & đã đăng xuất (${rec.username.ifEmpty { "acc" }})")
                     } catch (e: Exception) {
-                        failed = true
+                        nonLockFailed = true
                         messages.add("${p.label}: ${e.message ?: "Lỗi nạp cookie"}")
                     }
                 }
@@ -1237,7 +1493,7 @@ class WatchdogEngine(
                 } else {
                     while (drainLaunchQueue(nowMs)) {}
                 }
-                if (failed) throw AgentException(messages.joinToString("; "))
+                if (nonLockFailed || (succeededCount == 0 && lockedCount == 0)) throw AgentException(messages.joinToString("; "))
                 messages.joinToString("; ")
             }
             "fill_login" -> {
@@ -1245,14 +1501,27 @@ class WatchdogEngine(
                 runFillLogin(pkg, nowMs)
             }
             "fill_login_all" -> {
-                val targets = profiles.values.filter {
-                    val acc = effectiveAccountFor(it)
-                    it.enabled && acc != null && acc.username.isNotEmpty() && acc.password.isNotEmpty()
-                }.sortedBy { it.slot }
-                if (targets.isEmpty()) {
+                val preLockedMessages = mutableListOf<String>()
+                val targets = mutableListOf<CloneProfile>()
+                for (p in profiles.values.sortedBy { it.slot }) {
+                    val rawAcc = accounts[p.packageName]
+                    if (rawAcc != null) {
+                        val locked = findLockedMatch(rawAcc.username, rawAcc.cookie)
+                        if (locked != null) {
+                            quarantineLockedProfile(p, rawAcc, rawAcc.username, locked.reason)
+                            preLockedMessages.add("${p.label}: bỏ qua & đăng xuất (${locked.username.ifEmpty { "acc" }} đã bị khóa)")
+                            continue
+                        }
+                    }
+                    val acc = effectiveAccountFor(p)
+                    if (p.enabled && acc != null && acc.username.isNotEmpty() && acc.password.isNotEmpty()) {
+                        targets.add(p)
+                    }
+                }
+                if (targets.isEmpty() && preLockedMessages.isEmpty()) {
                     throw AgentException("Chưa có bản đang bật nào được lưu đủ tài khoản và mật khẩu.")
                 }
-                val messages = mutableListOf<String>()
+                val messages = preLockedMessages.toMutableList()
                 var failed = false
                 for (p in targets) {
                     try {
@@ -1278,25 +1547,67 @@ class WatchdogEngine(
                     android.refreshDiagnostics(profiles.keys)
                 } catch (_: Exception) {
                 }
+                val accTexts = try {
+                    android.accessibilityTexts()
+                } catch (_: Exception) {
+                    null
+                }
+                val tasksText = try {
+                    android.tasks()
+                } catch (_: Exception) {
+                    null
+                }
                 var loggedInCount = 0
                 var loggedOutCount = 0
+                var lockedCount = 0
                 for (p in profiles.values.sortedBy { it.slot }) {
+                    val pkgTexts = accTexts?.get(p.packageName).orEmpty()
+                    val sysTexts = accTexts?.get("android").orEmpty()
+                    val uiState = AndroidInspector.inspectUiTexts(pkgTexts, sysTexts)
+                    val actState = AndroidInspector.inspectActivityAuthOrAnr(tasksText, null, p.packageName)
+                    if (uiState == "locked" || actState == "locked") {
+                        val uiReason = AndroidInspector.detectLockedReason(pkgTexts) ?: "Phát hiện màn hình tài khoản bị khóa / đình chỉ."
+                        quarantineLockedProfile(p, effectiveAccountFor(p), p.username, uiReason)
+                        lockedCount++
+                        continue
+                    }
                     when (syncProfileFromCookieDb(p, verifyRemote = deepCheck, extractIntoVault = true)) {
                         "valid", "logged_in" -> loggedInCount++
                         "logged_out", "invalid" -> loggedOutCount++
+                        "locked" -> lockedCount++
                     }
                 }
-                if (loggedInCount + loggedOutCount > 0) {
+                if (loggedInCount + loggedOutCount + lockedCount > 0) {
                     saveAccounts()
                     saveState()
                 }
+                val lockedSuffix = if (lockedCount > 0) " · Phát hiện & đăng xuất $lockedCount acc bị khóa!" else ""
                 if (deepCheck) {
                     val readyBackup = profiles.values.count { (effectiveAccountFor(it)?.cookie?.isNotEmpty()) == true }
-                    "Đã kiểm tra SQLite ${profiles.size} bản: $loggedInCount đã đăng nhập (đã sao lưu cookie), $loggedOutCount chưa đăng nhập · Kho dự phòng có $readyBackup/${profiles.size} cookie."
+                    "Đã kiểm tra SQLite ${profiles.size} bản: $loggedInCount đã đăng nhập (đã sao lưu cookie), $loggedOutCount chưa đăng nhập · Kho dự phòng có $readyBackup/${profiles.size} cookie$lockedSuffix."
                 } else if (accOk) {
-                    "Đã bật Accessibility (Root) và cập nhật trạng thái."
+                    "Đã bật Accessibility (Root) và cập nhật trạng thái$lockedSuffix."
                 } else {
-                    "Đã cập nhật trạng thái (Accessibility đang chờ hệ thống kết nối)."
+                    "Đã cập nhật trạng thái (Accessibility đang chờ hệ thống kết nối)$lockedSuffix."
+                }
+            }
+            "manage_locked" -> {
+                val clearAll = command.optBoolean("force", false)
+                val targetId = command.optString("targetId", "").trim()
+                if (clearAll) {
+                    val count = lockedAccounts.size
+                    lockedAccounts.clear()
+                    saveAccounts()
+                    saveState()
+                    "Đã xóa $count tài khoản khỏi danh sách bị khóa."
+                } else {
+                    if (targetId.isEmpty()) throw AgentException("Thiếu targetId để gỡ tài khoản bị khóa.")
+                    val removed = lockedAccounts.remove(targetId)
+                        ?: throw AgentException("Không tìm thấy tài khoản trong danh sách bị khóa.")
+                    saveAccounts()
+                    saveState()
+                    val who = removed.username.ifEmpty { removed.lastLabel }.ifEmpty { removed.id }
+                    "Đã gỡ $who khỏi danh sách bị khóa (cho phép nhập / login lại)."
                 }
             }
             "self_update" -> {
@@ -1318,6 +1629,8 @@ class WatchdogEngine(
             p.loginMessage = res.message
             p.error = null
             res.message
+        } catch (e: CookieInstaller.LockedAccountException) {
+            throw e
         } catch (e: Exception) {
             val msg = e.message ?: "Lỗi nạp cookie"
             if ("401" in msg) {
@@ -1333,6 +1646,12 @@ class WatchdogEngine(
 
     private fun runFillLogin(pkg: String, nowMs: Long): String {
         val p = requireProfile(pkg)
+        accounts[pkg]?.let { rawAcc ->
+            findLockedMatch(rawAcc.username, rawAcc.cookie)?.let { locked ->
+                quarantineLockedProfile(p, rawAcc, rawAcc.username, locked.reason)
+                throw AgentException("Tài khoản ${locked.username.ifEmpty { p.label }} đã bị khóa (${locked.reason}) — đã đăng xuất và chặn đăng nhập lại.")
+            }
+        }
         val acc = effectiveAccountFor(p) ?: throw AgentException("${p.label} chưa gán tài khoản.")
         if (acc.username.isEmpty() || acc.password.isEmpty()) {
             throw AgentException("${p.label} chưa có đủ tài khoản & mật khẩu.")
@@ -1344,6 +1663,11 @@ class WatchdogEngine(
         }
         val res = loginFiller?.invoke(acc) ?: LoginAutomator.fillCredentials(android, acc)
         when (res.status) {
+            "locked" -> {
+                val rec = quarantineLockedProfile(p, acc, acc.username, res.message)
+                val who = rec.username.ifEmpty { p.label }
+                return "Phát hiện tài khoản $who bị khóa (${rec.reason}) — đã đăng xuất & chuyển vào danh sách Tài khoản bị khóa."
+            }
             "auth_required" -> {
                 p.loginStatus = "manual_verification_required"
                 p.healthState = "auth_required"
@@ -1604,6 +1928,7 @@ class WatchdogEngine(
         prefetchedPeers: Set<UdpPeer>? = null,
         usePrefetchedPeers: Boolean = false,
         onDeferRecovery: ((DeferredLaunch) -> Unit)? = null,
+        onDeferQuarantine: ((PendingQuarantine) -> Unit)? = null,
         epoch: Long = 0L,
     ) {
         fun triggerRecovery(reason: String, forceStop: Boolean, leaveTap: Pair<Int, Int>? = null) {
@@ -1628,6 +1953,20 @@ class WatchdogEngine(
             }
             !snap.uiXml.isNullOrEmpty() -> AndroidInspector.inspectUiXml(snap.uiXml, pkg, bounds)
             else -> "unknown"
+        }
+
+        if (fastState == "locked" || uiState == "locked") {
+            val pkgTexts = snap.accessibilityMap?.get(pkg).orEmpty()
+            val reason = AndroidInspector.detectLockedReason(pkgTexts)
+                ?: "Phát hiện màn hình tài khoản bị khóa / đình chỉ trên Roblox."
+            val curAcc = effectiveAccountFor(p)
+            if (onDeferQuarantine != null) {
+                quarantineLockedStateOnlyLocked(p, curAcc, p.username, reason)
+                onDeferQuarantine(PendingQuarantine(pkg))
+            } else {
+                quarantineLockedProfile(p, curAcc, p.username, reason)
+            }
+            return
         }
 
         if (fastState == "auth_required" || uiState == "auth_required") {
@@ -1844,6 +2183,7 @@ class WatchdogEngine(
         if (shouldYieldForCommand()) return
 
         var pendingRecovery: DeferredLaunch? = null
+        val pendingQuarantines = mutableListOf<PendingQuarantine>()
         synchronized(stateLock) {
             if (shouldYieldForCommand() || !watch || launchEpoch.get() != epoch) return
             val liveCfg = effectiveConfig()
@@ -1865,6 +2205,9 @@ class WatchdogEngine(
                         usePrefetchedPeers = true,
                         onDeferRecovery = { deferred ->
                             if (pendingRecovery == null) pendingRecovery = deferred
+                        },
+                        onDeferQuarantine = { pq ->
+                            pendingQuarantines.add(pq)
                         },
                         epoch = epoch,
                     )
@@ -1888,6 +2231,14 @@ class WatchdogEngine(
                         epoch = epoch,
                         fromQueue = false,
                     )
+                }
+            }
+        }
+
+        if (pendingQuarantines.isNotEmpty()) {
+            synchronized(launchLock) {
+                for (pq in pendingQuarantines) {
+                    executeQuarantineDeviceLogout(pq.pkg)
                 }
             }
         }
@@ -1983,7 +2334,9 @@ class WatchdogEngine(
             } else if (isRunning && inputs.accTexts != null) {
                 val pkgTexts = inputs.accTexts[pkg].orEmpty()
                 val ui = AndroidInspector.inspectUiTexts(pkgTexts, inputs.accTexts["android"].orEmpty())
-                if (ui == "auth_required") {
+                if (ui == "locked") {
+                    p.loginStatus = "locked"
+                } else if (ui == "auth_required") {
                     val lower = pkgTexts.joinToString(" | ").lowercase()
                     val isChallenge = listOf("arkose", "captcha", "verify you are human", "two-step", "2-step", "verification", "xác minh").any { it in lower }
                     p.loginStatus = if (isChallenge) "manual_verification_required" else "logged_out"
@@ -2025,6 +2378,12 @@ class WatchdogEngine(
             }
             put("rejoinConfig", effectiveConfig().toJson())
             put("profiles", profJson)
+            put(
+                "lockedAccounts",
+                JSONArray().apply {
+                    lockedAccounts.values.sortedByDescending { it.detectedAt }.forEach { put(it.toJson(includeHash = false)) }
+                },
+            )
             grid?.let { put("grid", it.toJson()) }
             put("freeform", inputs.freeform)
             put("publicKey", crypto.publicJwk())
