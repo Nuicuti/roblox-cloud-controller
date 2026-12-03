@@ -101,6 +101,7 @@ export const commandSchema = z.discriminatedUnion("action", [
       iv: z.string().regex(/^[A-Za-z0-9+/=]+$/).max(32),
       data: z.string().regex(/^[A-Za-z0-9+/=]+$/).max(180000),
     }).strict(),
+    enabled: z.boolean().optional(),
     force: z.boolean().optional(),
   }).strict(),
   z.object({ action: z.literal("check_spares") }).strict(),

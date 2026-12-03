@@ -169,6 +169,7 @@ export default function Dashboard() {
   const [sparesOpen, setSparesOpen] = useState(false);
   const [spareInput, setSpareInput] = useState("");
   const [spareReplaceMode, setSpareReplaceMode] = useState(false);
+  const [spareAutoFillNow, setSpareAutoFillNow] = useState(true);
   const [rows, setRows] = useState(2);
   const [cols, setCols] = useState(2);
   const [tab, setTab] = useState<"accounts" | "rejoin" | "activity">("accounts");
@@ -2612,10 +2613,14 @@ export default function Dashboard() {
                 });
                 if (!current?.telemetry?.publicKey) throw new Error("Máy chưa gửi khóa public key.");
                 const sealed = await sealAccounts(current.telemetry.publicKey, records);
-                await send({ action: "add_spares", sealed, force: spareReplaceMode });
+                await send({ action: "add_spares", sealed, enabled: spareAutoFillNow, force: spareReplaceMode });
                 setSpareInput("");
                 setSparesOpen(false);
-                setNotice(`Đã mã hóa và thêm ${records.length} tài khoản vào Kho Dự Phòng.`);
+                setNotice(
+                  spareAutoFillNow
+                    ? `Đã mã hóa ${records.length} tài khoản vào Kho Dự Phòng và tự thay vào các ô đang trống.`
+                    : `Đã mã hóa và thêm ${records.length} tài khoản vào Kho Dự Phòng.`,
+                );
                 void refresh();
               } catch (problem) {
                 setError(problem instanceof Error ? problem.message : "Chưa thêm được tài khoản dự phòng.");
@@ -2637,6 +2642,14 @@ export default function Dashboard() {
               />
             </label>
             <label className="checkbox-label" style={{ marginTop: 10 }}>
+              <input
+                type="checkbox"
+                checked={spareAutoFillNow}
+                onChange={e => setSpareAutoFillNow(e.target.checked)}
+              />{" "}
+              Tự động lấy acc thay &amp; mở ngay các tab đang trống / bị cách ly
+            </label>
+            <label className="checkbox-label" style={{ marginTop: 8 }}>
               <input
                 type="checkbox"
                 checked={spareReplaceMode}

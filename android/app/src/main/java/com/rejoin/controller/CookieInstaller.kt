@@ -291,9 +291,67 @@ object CookieInstaller {
         return res.status to res.username
     }
 
-    fun clearCookies(pkg: String): Boolean {
+    fun clearCookies(pkg: String): Boolean = clearCookies(null, pkg)
+
+    fun clearCookies(context: Context?, pkg: String): Boolean {
         if (!ConfigLimits.isAllowedPackage(pkg)) return false
         RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 5)
+        // Preserve existing Chromium Cookies SQLite schema when present so next login doesn't have to cold-boot 12s to recreate it.
+        var dbClearedInPlace = false
+        val existingDb = if (context != null) findCookieDbPath(pkg, requireNonEmpty = true) else null
+        if (context != null && existingDb != null) {
+            val myUid = Process.myUid()
+            val uidGid = resolvePkgUidGid(context, pkg, existingDb)
+            val workDir = File(context.cacheDir, "ck_clr_${pkg.replace('.', '_')}")
+            if (workDir.exists()) workDir.deleteRecursively()
+            workDir.mkdirs()
+            val localDb = File(workDir, "Cookies")
+            try {
+                RootShell.runRaw(
+                    "(/system/bin/cp -f ${RootShell.quote(existingDb)} ${RootShell.quote(localDb.absolutePath)} || cp -f ${RootShell.quote(existingDb)} ${RootShell.quote(localDb.absolutePath)}) && " +
+                        "(cp -f ${RootShell.quote("$existingDb-wal")} ${RootShell.quote("${localDb.absolutePath}-wal")} 2>/dev/null || true) && " +
+                        "(cp -f ${RootShell.quote("$existingDb-shm")} ${RootShell.quote("${localDb.absolutePath}-shm")} 2>/dev/null || true) && " +
+                        "chown -R $myUid:$myUid ${RootShell.quote(workDir.absolutePath)} && chmod -R 600 ${RootShell.quote(workDir.absolutePath)} && chmod 700 ${RootShell.quote(workDir.absolutePath)}",
+                    check = false,
+                    timeoutSec = 6,
+                )
+                if (localDb.exists() && localDb.length() > 0L) {
+                    SQLiteDatabase.openDatabase(localDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                        var hasCookiesTable = false
+                        db.rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='cookies'", null).use { c ->
+                            hasCookiesTable = c.moveToFirst()
+                        }
+                        if (hasCookiesTable) {
+                            db.delete("cookies", "host_key LIKE ?", arrayOf("%.roblox.com%"))
+                            db.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { c -> c.moveToFirst() }
+                            db.rawQuery("PRAGMA journal_mode=DELETE", null).use { c -> c.moveToFirst() }
+                            dbClearedInPlace = true
+                        }
+                    }
+                    if (dbClearedInPlace) {
+                        val chownPart = if (uidGid.isNotEmpty()) {
+                            "chown ${RootShell.quote(uidGid)} ${RootShell.quote(existingDb)} && "
+                        } else {
+                            ""
+                        }
+                        val pushRes = RootShell.runRaw(
+                            "(/system/bin/cp -f ${RootShell.quote(localDb.absolutePath)} ${RootShell.quote(existingDb)} || cp -f ${RootShell.quote(localDb.absolutePath)} ${RootShell.quote(existingDb)}) && " +
+                                "rm -f ${RootShell.quote("$existingDb-wal")} ${RootShell.quote("$existingDb-shm")} ${RootShell.quote("$existingDb-journal")} ${RootShell.quote("$existingDb.noka-backup")} && " +
+                                "(rm -f /data/data/$pkg/shared_prefs/RBX_LOGIN* /data/user/0/$pkg/shared_prefs/RBX_LOGIN* 2>/dev/null || true) && " +
+                                chownPart +
+                                "chmod 660 ${RootShell.quote(existingDb)} && " +
+                                "(/system/bin/restorecon ${RootShell.quote(existingDb)} 2>/dev/null || true)",
+                            check = false,
+                            timeoutSec = 6,
+                        )
+                        if (pushRes.exitCode == 0) return true
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                workDir.deleteRecursively()
+            }
+        }
         val targets = buildList {
             for (base in candidatePaths(pkg)) {
                 add(base)

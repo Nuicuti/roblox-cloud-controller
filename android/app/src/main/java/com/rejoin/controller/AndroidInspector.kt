@@ -1102,7 +1102,7 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
         CookieInstaller.quickCookieDbPresence(pkgs)
 
     override fun clearPackageCookies(pkg: String): Boolean =
-        CookieInstaller.clearCookies(pkg)
+        CookieInstaller.clearCookies(context, pkg)
 
     override fun memoryInfo(): SystemMemInfo? {
         var totalHint = 0

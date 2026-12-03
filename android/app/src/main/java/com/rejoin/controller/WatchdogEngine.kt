@@ -26,6 +26,8 @@ data class QueuedLaunch(
     val packageName: String,
     val forceStop: Boolean,
     val leaveTap: Pair<Int, Int>? = null,
+    val earliestMs: Long = 0L,
+    val skipIfInGame: Boolean = false,
 )
 
 data class DeferredLaunch(
@@ -38,6 +40,7 @@ data class DeferredLaunch(
     val fromQueue: Boolean,
     val leaveTap: Pair<Int, Int>? = null,
     val rawKey: String = "",
+    val skipIfInGame: Boolean = false,
 )
 
 data class PendingQuarantine(
@@ -625,12 +628,15 @@ class WatchdogEngine(
                 }
                 if (target != null) {
                     launchPackage(pkg, target.placeId, target.jobId, forceStop = true)
+                    val doneNow = System.currentTimeMillis()
                     withOptionalLock(stateLock) {
-                        val doneNow = System.currentTimeMillis()
                         health[pkg] = HealthTracker(lastCheckMs = doneNow, lastLaunchMs = doneNow)
                         lastAnyLaunchMs = doneNow
                         lastAnyLaunchPkg = pkg
                         profiles[pkg]?.lastRejoinAt = doneNow
+                        if (target.placeId.isNotEmpty() || target.jobId.isNotEmpty()) {
+                            enqueueLaunch(pkg, forceStop = false, earliestMs = doneNow + 14_000L, skipIfInGame = true)
+                        }
                         saveState()
                     }
                 }
@@ -648,7 +654,7 @@ class WatchdogEngine(
                     android.clearPackageCookies(pkg)
                 } catch (_: Exception) {
                 }
-                val target: ResolvedTarget? = withOptionalLock(stateLock) {
+                val cfgTarget = withOptionalLock(stateLock) {
                     val p = profiles[pkg] ?: return@withOptionalLock null
                     rememberAccountLocked(p, finalAcc)
                     p.enabled = true
@@ -674,8 +680,9 @@ class WatchdogEngine(
                         resolved
                     }
                 }
-                if (target != null) {
-                    launchPackage(pkg, target.placeId, target.jobId, forceStop = true)
+                if (cfgTarget != null) {
+                    // Launch clean login/home screen first (no game deep link while logged out).
+                    launchPackage(pkg, "", "", forceStop = true)
                     val launchedAt = System.currentTimeMillis()
                     withOptionalLock(stateLock) {
                         health[pkg] = HealthTracker(lastCheckMs = launchedAt, lastLaunchMs = launchedAt)
@@ -705,10 +712,16 @@ class WatchdogEngine(
                                 "logged_in" -> {
                                     p.loginStatus = "logged_in"
                                     p.loginMessage = "${notePrefix}${res.message}"
+                                    if (cfgTarget.placeId.isNotEmpty() || cfgTarget.jobId.isNotEmpty()) {
+                                        enqueueLaunch(pkg, forceStop = false, earliestMs = System.currentTimeMillis() + 10_000L, skipIfInGame = true)
+                                    }
                                 }
                                 "submitted" -> {
                                     p.loginStatus = "unverified_ingame"
                                     p.loginMessage = "${notePrefix}${res.message}"
+                                    if (cfgTarget.placeId.isNotEmpty() || cfgTarget.jobId.isNotEmpty()) {
+                                        enqueueLaunch(pkg, forceStop = false, earliestMs = System.currentTimeMillis() + 12_000L, skipIfInGame = true)
+                                    }
                                 }
                                 else -> {
                                     p.loginMessage = "${notePrefix}Đã gán TK ${finalAcc.username}: ${res.message}"
@@ -1232,12 +1245,18 @@ class WatchdogEngine(
         val currentGrid = grid
         if (currentGrid != null) {
             val nativeNoka = android.nativeFloatingSupported(listOf(pkg))
-            if (!nativeNoka && !android.freeformSupported()) throw AgentException("Không khôi phục được freeform.")
+            if (!nativeNoka && !android.freeformSupported()) {
+                android.open(pkg, freeform = false, placeId = placeId, jobId = jobId)
+                return
+            }
             val (w, h) = android.displaySize()
             val cells = AndroidInspector.gridBounds(w, h, currentGrid.rows, currentGrid.cols, currentGrid.gap, currentGrid.top, currentGrid.bottom)
             val profile = requireProfile(pkg)
-            if (profile.slot > cells.size) throw AgentException("Vị trí bản nằm ngoài lưới.")
-            android.resize(pkg, cells[profile.slot - 1], launch = true, placeId = placeId, jobId = jobId)
+            if (profile.slot in 1..cells.size) {
+                android.resize(pkg, cells[profile.slot - 1], launch = true, placeId = placeId, jobId = jobId)
+            } else {
+                android.open(pkg, freeform = false, placeId = placeId, jobId = jobId)
+            }
         } else {
             android.open(pkg, freeform = false, placeId = placeId, jobId = jobId)
         }
@@ -1256,12 +1275,18 @@ class WatchdogEngine(
             quarantineLockedProfile(profile, rawAcc, candidateUser, locked.reason)
             throw AgentException("Tài khoản ${locked.username.ifEmpty { profile.label }} đang bị khóa (${locked.reason}) — đã đăng xuất và chặn đăng nhập lại.")
         }
+        val acc = effectiveAccountFor(profile)
+        val loggedOutManual = acc == null
         profile.enabled = true
         profile.error = null
         profile.healthState = "booting"
-        profile.healthMessage = if (leaveTap != null) "Đang bấm Leave và join lại game." else "Đang khởi chạy vào game."
+        profile.healthMessage = when {
+            leaveTap != null -> "Đang bấm Leave và join lại game."
+            loggedOutManual -> "Đang mở Roblox để bạn đăng nhập tài khoản mới."
+            else -> "Đang khởi chạy vào game."
+        }
         val cfg = effectiveConfig()
-        val target = resolveEffectiveTarget(profile, cfg, nowMs)
+        val target = if (loggedOutManual) ResolvedTarget("", "", "") else resolveEffectiveTarget(profile, cfg, nowMs)
         profile.lastTargetKey = target.rawKey
         saveState()
         launchPackage(pkg, target.placeId, target.jobId, forceStop, leaveTap)
@@ -1273,12 +1298,24 @@ class WatchdogEngine(
         saveState()
     }
 
-    fun enqueueLaunch(pkg: String, forceStop: Boolean = false, leaveTap: Pair<Int, Int>? = null) {
-        launchQueue.removeAll { it.packageName == pkg }
-        launchQueue.addLast(QueuedLaunch(pkg, forceStop, leaveTap))
-        profiles[pkg]?.apply {
-            healthState = "booting"
-            healthMessage = if (leaveTap != null) "Đang xếp hàng bấm Leave & join lại." else "Đang xếp hàng khởi chạy tuần tự."
+    fun enqueueLaunch(
+        pkg: String,
+        forceStop: Boolean = false,
+        leaveTap: Pair<Int, Int>? = null,
+        earliestMs: Long = 0L,
+        skipIfInGame: Boolean = false,
+    ) {
+        if (skipIfInGame) {
+            launchQueue.removeAll { it.packageName == pkg && it.skipIfInGame }
+        } else {
+            launchQueue.removeAll { it.packageName == pkg }
+        }
+        launchQueue.addLast(QueuedLaunch(pkg, forceStop, leaveTap, earliestMs, skipIfInGame))
+        if (!skipIfInGame) {
+            profiles[pkg]?.apply {
+                healthState = "booting"
+                healthMessage = if (leaveTap != null) "Đang xếp hàng bấm Leave & join lại." else "Đang xếp hàng khởi chạy tuần tự."
+            }
         }
     }
 
@@ -1819,6 +1856,10 @@ class WatchdogEngine(
                 }
                 saveAccounts()
                 openProfile(pkg, forceStop = true, nowMs = nowMs)
+                val target = rawTarget(p, effectiveConfig())
+                if (target.placeId.isNotEmpty() || target.jobId.isNotEmpty()) {
+                    enqueueLaunch(pkg, forceStop = false, earliestMs = System.currentTimeMillis() + 14_000L, skipIfInGame = true)
+                }
                 "${p.label}: $msg Đã tắt và mở lại tab."
             }
             "login_all" -> {
@@ -2037,6 +2078,7 @@ class WatchdogEngine(
             "add_spares" -> {
                 val records = crypto.decryptSpareAccounts(command.getJSONObject("sealed"))
                 val replaceAll = command.optBoolean("force", false)
+                val fillEmpty = if (command.has("enabled")) command.getBoolean("enabled") else false
                 if (replaceAll) spareAccounts.clear()
                 var addedCount = 0
                 var skippedLocked = 0
@@ -2057,12 +2099,48 @@ class WatchdogEngine(
                     }
                     addedCount++
                 }
+                val autoReplaced = mutableListOf<String>()
+                if ((fillEmpty || autoReplaceLocked) && spareAccounts.isNotEmpty()) {
+                    val waitingTargets = profiles.values
+                        .filter { p ->
+                            effectiveAccountFor(p) == null &&
+                                (fillEmpty || p.error?.contains("bị khóa") == true)
+                        }
+                        .sortedBy { it.slot }
+                    if (waitingTargets.isNotEmpty()) {
+                        val cfg = effectiveConfig()
+                        val useQueue = waitingTargets.size > 1 || cfg.delayBetweenClonesSec > 0
+                        for (p in waitingTargets) {
+                            try {
+                                val rep = assignSpareAccountToProfile(
+                                    p.packageName,
+                                    nowMs,
+                                    useQueue = useQueue,
+                                    notePrefix = "Tự thay từ Kho · ",
+                                ) ?: break
+                                autoReplaced.add(rep)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (useQueue && autoReplaced.isNotEmpty()) {
+                            if (cfg.delayBetweenClonesSec > 0) {
+                                drainLaunchQueue(nowMs)
+                            } else {
+                                while (drainLaunchQueue(nowMs)) {}
+                            }
+                        }
+                    }
+                }
                 saveAccounts()
                 saveState()
                 val emptyClones = profiles.values.count { effectiveAccountFor(it) == null }
                 val skipNote = if (skippedLocked > 0) " (bỏ qua $skippedLocked acc đang bị khóa)" else ""
-                val emptyNote = if (emptyClones > 0) " · Có $emptyClones tab trống đang chờ thay." else ""
-                "Đã thêm $addedCount acc vào Kho Dự Phòng$skipNote · Tổng cộng còn ${spareAccounts.size} acc$emptyNote"
+                val autoNote = if (autoReplaced.isNotEmpty()) {
+                    " · Tự thay & đang mở ${autoReplaced.size} tab (${autoReplaced.joinToString("; ")})"
+                } else if (emptyClones > 0) {
+                    " · Có $emptyClones tab trống đang chờ thay."
+                } else ""
+                "Đã thêm $addedCount acc vào Kho Dự Phòng$skipNote · Tổng cộng còn ${spareAccounts.size} acc$autoNote"
             }
             "check_spares" -> checkAllSpares(nowMs)
             "replace_from_spares" -> {
@@ -2386,22 +2464,46 @@ class WatchdogEngine(
         repeat(launchQueue.size) {
             val item = launchQueue.first()
             val h = health.getOrPut(item.packageName) { HealthTracker() }
-            if (canLaunch(item.packageName, h, nowMs, cfg)) {
+            if (nowMs >= item.earliestMs && canLaunch(item.packageName, h, nowMs, cfg)) {
                 launchQueue.removeFirst()
                 val p = profiles[item.packageName]
                 if (p != null) {
-                    val launchMsg = if (item.leaveTap != null) "Đang bấm Leave và join lại game." else "Đang khởi chạy vào game."
+                    val launchMsg = when {
+                        item.skipIfInGame -> p.healthMessage ?: "Đang kiểm tra vào server game."
+                        item.leaveTap != null -> "Đang bấm Leave và join lại game."
+                        effectiveAccountFor(p) == null -> "Đang mở Roblox để đăng nhập tài khoản mới."
+                        else -> "Đang khởi chạy vào game."
+                    }
                     p.enabled = true
                     p.error = null
-                    p.healthState = "booting"
-                    p.healthMessage = launchMsg
-                    val raw = rawTarget(p, cfg)
-                    h.lastLaunchMs = nowMs
-                    lastAnyLaunchMs = nowMs
-                    lastAnyLaunchPkg = item.packageName
-                    p.lastRejoinAt = System.currentTimeMillis()
+                    if (!item.skipIfInGame) {
+                        p.healthState = "booting"
+                        p.healthMessage = launchMsg
+                    }
+                    val raw = if (!item.skipIfInGame && effectiveAccountFor(p) == null) {
+                        ResolvedTarget("", "", "")
+                    } else {
+                        rawTarget(p, cfg)
+                    }
+                    if (!item.skipIfInGame) {
+                        h.lastLaunchMs = nowMs
+                        lastAnyLaunchMs = nowMs
+                        lastAnyLaunchPkg = item.packageName
+                        p.lastRejoinAt = System.currentTimeMillis()
+                    }
                     saveState()
-                    return DeferredLaunch(item.packageName, raw.placeId, raw.jobId, item.forceStop, launchMsg, epoch, fromQueue = true, leaveTap = item.leaveTap, rawKey = raw.rawKey)
+                    return DeferredLaunch(
+                        item.packageName,
+                        raw.placeId,
+                        raw.jobId,
+                        item.forceStop,
+                        launchMsg,
+                        epoch,
+                        fromQueue = true,
+                        leaveTap = item.leaveTap,
+                        rawKey = raw.rawKey,
+                        skipIfInGame = item.skipIfInGame,
+                    )
                 }
                 return null
             }
@@ -2420,13 +2522,55 @@ class WatchdogEngine(
                 if (!launch.fromQueue && !watch) return
                 cookies = orderedCookiesForShare(launch.pkg)
             }
+            if (launch.skipIfInGame) {
+                if (!android.running(launch.pkg)) return
+                val peers = try { android.udpPeers(launch.pkg) } catch (_: Exception) { null }
+                if (!peers.isNullOrEmpty()) {
+                    synchronized(stateLock) {
+                        profiles[launch.pkg]?.let { p ->
+                            p.healthState = "running"
+                            p.healthMessage = "Đang online trong game (${peers.size} kết nối server)."
+                            p.loginStatus = "logged_in"
+                            p.error = null
+                            saveState()
+                        }
+                    }
+                    return
+                }
+                val accTexts = try { android.accessibilityTexts() } catch (_: Exception) { null }
+                if (accTexts != null) {
+                    val ui = AndroidInspector.inspectUiTexts(accTexts[launch.pkg].orEmpty(), accTexts["android"].orEmpty())
+                    if (ui == "locked") {
+                        val reason = AndroidInspector.detectLockedReason(accTexts[launch.pkg].orEmpty())
+                            ?: "Phát hiện màn hình tài khoản bị khóa."
+                        val acc = synchronized(stateLock) { profiles[launch.pkg]?.let { effectiveAccountFor(it) } }
+                        synchronized(stateLock) {
+                            profiles[launch.pkg]?.let { quarantineLockedStateOnlyLocked(it, acc, it.username, reason) }
+                        }
+                        executeQuarantineDeviceLogout(launch.pkg)
+                        return
+                    }
+                    if (ui == "auth_required") {
+                        synchronized(stateLock) {
+                            profiles[launch.pkg]?.let { p ->
+                                health.getOrPut(launch.pkg) { HealthTracker() }.authPaused = true
+                                p.healthState = "auth_required"
+                                p.loginStatus = "logged_out"
+                                p.healthMessage = "Clone chưa đăng nhập / yêu cầu xác minh — tạm dừng join server."
+                                saveState()
+                            }
+                        }
+                        return
+                    }
+                }
+            }
             val resolved = resolveShareTarget(launch.placeId, launch.jobId, cookies)
             try {
                 launchPackage(launch.pkg, resolved.placeId, resolved.jobId, launch.forceStop, launch.leaveTap)
                 synchronized(stateLock) {
                     val p = profiles[launch.pkg] ?: return@synchronized
                     val doneNow = System.currentTimeMillis()
-                    if (launch.fromQueue) {
+                    if (launch.fromQueue && !launch.skipIfInGame) {
                         health[launch.pkg] = HealthTracker(lastCheckMs = doneNow, lastLaunchMs = doneNow)
                     } else {
                         health.getOrPut(launch.pkg) { HealthTracker() }.lastLaunchMs = doneNow
@@ -2436,6 +2580,12 @@ class WatchdogEngine(
                     p.lastRejoinAt = doneNow
                     p.lastTargetKey = resolved.rawKey.ifEmpty { launch.rawKey }
                     p.error = null
+                    if (!launch.skipIfInGame && launch.fromQueue && launch.forceStop &&
+                        (resolved.placeId.isNotEmpty() || resolved.jobId.isNotEmpty()) &&
+                        effectiveAccountFor(p)?.cookie?.isNotEmpty() == true
+                    ) {
+                        enqueueLaunch(launch.pkg, forceStop = false, earliestMs = doneNow + 14_000L, skipIfInGame = true)
+                    }
                     saveState()
                 }
             } catch (e: Exception) {
@@ -2895,6 +3045,7 @@ class WatchdogEngine(
                 }
             }
             val acc = effectiveAccountFor(p)
+            val queuedNow = launchQueue.any { it.packageName == pkg }
             val item = p.toStateJson().apply {
                 put("running", isRunning)
                 put("inGameOnline", inGameOnline)
@@ -2902,7 +3053,15 @@ class WatchdogEngine(
                 put("hasPassword", acc?.password?.isNotEmpty() == true)
                 put("hasCookie", acc?.cookie?.isNotEmpty() == true)
                 put("appStatus", if (isRunning) "running" else "stopped")
-                if (!has("healthState")) put("healthState", if (isRunning) "running" else "stopped")
+                if (!has("healthState")) {
+                    put("healthState", if (isRunning) "running" else "stopped")
+                } else if (!isRunning && !queuedNow && optString("healthState") in setOf("booting", "running", "teleporting")) {
+                    put("healthState", "stopped")
+                    if (p.error.isNullOrEmpty()) put("healthMessage", "Đã tắt.")
+                } else if (isRunning && inGameOnline && optString("healthState") == "booting") {
+                    put("healthState", "running")
+                    put("healthMessage", "Đang online trong game.")
+                }
                 inputs.tasks[pkg]?.let { put("taskId", it) }
                 if (isRunning) inputs.rssMap[pkg]?.let { put("ramMb", it) }
             }

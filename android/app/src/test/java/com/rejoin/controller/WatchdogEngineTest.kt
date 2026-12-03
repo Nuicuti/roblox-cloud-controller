@@ -1682,4 +1682,87 @@ class WatchdogEngineTest {
         assertTrue(purgeMsg.contains("Đã xóa 1 acc hết hạn"))
         assertEquals(0, reloaded.spareAccounts.size)
     }
+
+    @Test
+    fun `add_spares auto-fills waiting empty slots and logged-out open works even when slot exceeds grid`() {
+        val dir = tempFolder.newFolder("autofill-and-open")
+        val crypto = CryptoStore(dir)
+        val launchedTargets = mutableListOf<Pair<String, String>>()
+        val injected = mutableListOf<String>()
+
+        val dev = object : AndroidDevice {
+            override fun packages() = listOf("premium.nokaA", "premium.nokaB")
+            override fun running(pkg: String) = false
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun probeCookieDb(pkg: String, verifyRemote: Boolean) =
+                CookieInstaller.SqliteCookieProbe(supported = true, hasDb = false)
+            override fun udpPeers(pkg: String) = emptySet<UdpPeer>()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun freeformSupported() = true
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) {
+                launchedTargets.add(pkg to placeId)
+            }
+            override fun close(pkg: String) {}
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
+                if (launch) launchedTargets.add(pkg to placeId)
+                return 1
+            }
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "12"
+        }
+
+        val engine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            cookieWriter = { acc ->
+                injected.add(acc.username)
+                CookieInstaller.InstallResult("valid", "OK")
+            },
+            spareChecker = { _ ->
+                CookieInstaller.AccountCheckResult("valid", "AutoSpareUser")
+            },
+        )
+        engine.scan()
+        engine.grid = GridSettings(rows = 1, cols = 1, gap = 4, top = 24, bottom = 44)
+        engine.execute(
+            JSONObject().put("action", "set_rejoin_config").put(
+                "config",
+                RejoinConfig(enabled = false, placeId = "104067066727140", delayAfterLaunchSec = 0, delayBetweenClonesSec = 0).toJson(),
+            ),
+        )
+
+        // 1) Opening logged-out slot=2 while grid=1x1 does not throw and opens login launcher (placeId="").
+        val openMsg = engine.execute(JSONObject().put("action", "open").put("package", "premium.nokaB"), nowMs = 10_000)
+        assertTrue(openMsg.contains("Đã mở"))
+        assertEquals(listOf("premium.nokaB" to ""), launchedTargets)
+
+        // 2) add_spares with enabled=true immediately auto-fills empty slots without waiting for another click.
+        launchedTargets.clear()
+        val addMsg = engine.execute(
+            JSONObject()
+                .put("action", "add_spares")
+                .put("enabled", true)
+                .put(
+                    "sealed",
+                    sealTestAccounts(
+                        crypto,
+                        listOf(
+                            mapOf("package" to "", "username" to "AutoSpareUser", "password" to "", "cookie" to "_|WARNING:auto_1"),
+                        ),
+                    ),
+                ),
+            nowMs = 20_000,
+        )
+        assertTrue(addMsg.contains("Tự thay"))
+        assertEquals(listOf("AutoSpareUser"), injected)
+        assertEquals("AutoSpareUser", engine.profiles["premium.nokaA"]?.username)
+        assertTrue(launchedTargets.any { it.first == "premium.nokaA" && it.second == "104067066727140" })
+    }
 }
