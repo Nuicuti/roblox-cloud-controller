@@ -1024,11 +1024,15 @@ export default function Dashboard() {
                   <div className="panel-tabs">
                     <button className={tab === "accounts" ? "chosen" : ""} onClick={() => setTab("accounts")}>
                       Clone &amp; Trạng thái <span>{profiles.length}</span>
-                      {spareAccounts.length > 0 && (
-                        <span style={{ background: "#4fb4ff26", color: "#7cc8ff", marginLeft: 4 }}>
-                          Kho: {usableSpareCount}
-                        </span>
-                      )}
+                      <span
+                        style={{
+                          background: usableSpareCount > 0 ? "#4fb4ff26" : "rgba(255,255,255,0.06)",
+                          color: usableSpareCount > 0 ? "#7cc8ff" : "#8a96a8",
+                          marginLeft: 4,
+                        }}
+                      >
+                        Kho: {usableSpareCount}
+                      </span>
                       {lockedAccounts.length > 0 && (
                         <span style={{ background: "#f2949433", color: "#f29494", marginLeft: 4 }}>
                           Khóa: {lockedAccounts.length}
@@ -1099,6 +1103,181 @@ export default function Dashboard() {
                             <Plus size={15} /> Nhập hàng loạt tài khoản
                           </button>
                         </div>
+                      </div>
+
+                      <div
+                        id="spare-db-section"
+                        style={{
+                          marginTop: 4,
+                          marginBottom: 14,
+                          padding: "12px 14px",
+                          borderRadius: 10,
+                          border: usableSpareCount > 0 ? "1px solid #4fb4ff44" : "1px solid var(--border)",
+                          background: usableSpareCount > 0 ? "rgba(79, 180, 255, 0.04)" : "rgba(255,255,255,0.018)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            marginBottom: spareAccounts.length > 0 ? 10 : 0,
+                          }}
+                        >
+                          <div>
+                            <h3 style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, margin: 0, fontSize: 14 }}>
+                              <Layers3 size={15} color={usableSpareCount > 0 ? "#7cc8ff" : "#8a96a8"} />
+                              Database / Kho Acc Dự Phòng
+                              <span
+                                className={`status-pill ${usableSpareCount > 0 ? "green" : "gray"}`}
+                                style={{ fontSize: 11 }}
+                              >
+                                Còn {usableSpareCount}/{spareAccounts.length}
+                              </span>
+                              {validSpareCount > 0 && (
+                                <span className="status-pill green" style={{ fontSize: 11 }}>
+                                  Cookie sống: {validSpareCount}
+                                </span>
+                              )}
+                              {invalidSpareCount > 0 && (
+                                <span className="status-pill red" style={{ fontSize: 11 }}>
+                                  Hết hạn: {invalidSpareCount}
+                                </span>
+                              )}
+                              {online && (current.telemetry?.buildCode ?? 0) > 0 && (current.telemetry?.buildCode ?? 0) < 53 && (
+                                <span className="status-pill yellow" style={{ fontSize: 11 }}>
+                                  Cần bấm &quot;Cập nhật APK&quot; (lên build 53)
+                                </span>
+                              )}
+                            </h3>
+                            <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8a96a8" }}>
+                              Lưu trữ danh sách acc dự phòng (mã hóa E2EE) để kiểm tra còn bao nhiêu acc hợp lệ và tự
+                              động hoặc bấm thay vào clone bị cách ly.
+                            </p>
+                          </div>
+
+                          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="row-action"
+                              disabled={blocked}
+                              style={{
+                                color: autoReplaceLocked ? "#b6f273" : "#8a96a8",
+                                borderColor: autoReplaceLocked ? "#b6f27344" : "var(--border)",
+                              }}
+                              onClick={() => issue({ action: "manage_spares", enabled: !autoReplaceLocked })}
+                              title="Khi phát hiện acc bị khóa và cách ly, tự động lấy 1 acc sạch trong Kho Dự Phòng đăng nhập thay vào"
+                            >
+                              {autoReplaceLocked ? "Tự thay khi khóa: BẬT" : "Tự thay khi khóa: TẮT"}
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary compact"
+                              disabled={blocked || !current?.telemetry?.publicKey}
+                              onClick={() => {
+                                setError("");
+                                setSpareInput("");
+                                setSpareReplaceMode(false);
+                                setSparesOpen(true);
+                              }}
+                            >
+                              <Plus size={14} /> Nhập vào Database
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary compact"
+                              disabled={blocked || !spareAccounts.length}
+                              onClick={() => issue({ action: "check_spares" })}
+                              title="Kiểm tra toàn bộ cookie trong Kho Dự Phòng xem còn bao nhiêu acc sống, loại acc bị khóa"
+                            >
+                              <RefreshCw size={14} /> Kiểm tra DB
+                            </button>
+                            <button
+                              type="button"
+                              className="primary compact"
+                              disabled={blocked || emptyProfilesCount === 0 || usableSpareCount === 0}
+                              onClick={() => issue({ action: "replace_from_spares" })}
+                              title={
+                                emptyProfilesCount === 0
+                                  ? "Chưa có tab nào trống tài khoản"
+                                  : `Thay acc dự phòng vào ${emptyProfilesCount} tab trống & mở lại`
+                              }
+                            >
+                              <ArrowRight size={14} /> Thay {emptyProfilesCount > 0 ? `${emptyProfilesCount} ô trống` : "ô trống"}
+                            </button>
+                            {invalidSpareCount > 0 && (
+                              <button
+                                type="button"
+                                className="row-action"
+                                style={{ color: "#f2cb73", borderColor: "#f2cb7344" }}
+                                disabled={blocked}
+                                onClick={() => issue({ action: "manage_spares", targetId: "__invalid__" })}
+                              >
+                                Xóa {invalidSpareCount} hết hạn
+                              </button>
+                            )}
+                            {spareAccounts.length > 0 && (
+                              <button
+                                type="button"
+                                className="row-action"
+                                style={{ color: "#f29494", borderColor: "#f2949433" }}
+                                disabled={blocked}
+                                onClick={() => issue({ action: "manage_spares", force: true })}
+                                title="Xóa toàn bộ tài khoản trong Kho Dự Phòng"
+                              >
+                                <Trash2 size={13} /> Xóa kho
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {spareAccounts.length > 0 && (
+                          <div className="account-list" style={{ gap: 6, maxHeight: 220, overflowY: "auto" }}>
+                            {spareAccounts.map((sp, idx) => (
+                              <div
+                                key={sp.id}
+                                className="account-row"
+                                style={{ padding: "8px 12px", background: "rgba(18, 22, 31, 0.72)" }}
+                              >
+                                <div className="noka-icon" style={{ width: 28, height: 28, fontSize: 12 }}>
+                                  #{idx + 1}
+                                </div>
+                                <div className="account-info">
+                                  <b>{sp.username || "(Chỉ có cookie)"}</b>
+                                  <div className="status-badges">
+                                    {sp.hasCookie && <span className="status-pill blue">Có Cookie</span>}
+                                    {sp.hasPassword && <span className="status-pill gray">Có TK/MK</span>}
+                                    {sp.status === "valid" ? (
+                                      <span className="status-pill green">Còn sống</span>
+                                    ) : sp.status === "invalid" ? (
+                                      <span className="status-pill red">Hết hạn (401)</span>
+                                    ) : (
+                                      <span className="status-pill gray">Chưa kiểm tra</span>
+                                    )}
+                                  </div>
+                                  {sp.statusMessage && (
+                                    <small style={{ color: sp.status === "invalid" ? "#f29494" : undefined }}>
+                                      {sp.statusMessage}
+                                    </small>
+                                  )}
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="row-action"
+                                    style={{ color: "#f29494", borderColor: "#f2949433" }}
+                                    disabled={blocked}
+                                    onClick={() => issue({ action: "manage_spares", targetId: sp.id })}
+                                  >
+                                    <Trash2 size={13} /> Xóa
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       <div className="account-list">
@@ -1298,174 +1477,6 @@ export default function Dashboard() {
                           Chọn “Quét Clone” để nhận diện các bản clone đã cài trên máy Redfinger.
                         </div>
                       )}
-
-                      <div
-                        style={{
-                          marginTop: 18,
-                          padding: 14,
-                          borderRadius: 10,
-                          border: usableSpareCount > 0 ? "1px solid #4fb4ff44" : "1px solid var(--border)",
-                          background: usableSpareCount > 0 ? "rgba(79, 180, 255, 0.04)" : "rgba(255,255,255,0.015)",
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            marginBottom: spareAccounts.length > 0 ? 12 : 6,
-                          }}
-                        >
-                          <div>
-                            <h3 style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, margin: 0, fontSize: 14 }}>
-                              <Layers3 size={15} color={usableSpareCount > 0 ? "#7cc8ff" : "#8a96a8"} />
-                              Database / Kho Acc Dự Phòng
-                              <span
-                                className={`status-pill ${usableSpareCount > 0 ? "green" : "gray"}`}
-                                style={{ fontSize: 11 }}
-                              >
-                                Còn {usableSpareCount}/{spareAccounts.length}
-                              </span>
-                              {validSpareCount > 0 && (
-                                <span className="status-pill green" style={{ fontSize: 11 }}>
-                                  Cookie sống: {validSpareCount}
-                                </span>
-                              )}
-                              {invalidSpareCount > 0 && (
-                                <span className="status-pill red" style={{ fontSize: 11 }}>
-                                  Hết hạn: {invalidSpareCount}
-                                </span>
-                              )}
-                            </h3>
-                            <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8a96a8" }}>
-                              Lưu trữ danh sách acc dự phòng (mã hóa E2EE trên máy) để kiểm tra còn bao nhiêu acc hợp lệ
-                              và tự động hoặc bấm thay vào clone vừa bị cách ly.
-                            </p>
-                          </div>
-
-                          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                            <button
-                              type="button"
-                              className="row-action"
-                              disabled={blocked}
-                              style={{
-                                color: autoReplaceLocked ? "#b6f273" : "#8a96a8",
-                                borderColor: autoReplaceLocked ? "#b6f27344" : "var(--border)",
-                              }}
-                              onClick={() => issue({ action: "manage_spares", enabled: !autoReplaceLocked })}
-                              title="Khi phát hiện acc bị khóa và cách ly, tự động lấy 1 acc sạch trong Kho Dự Phòng đăng nhập thay vào"
-                            >
-                              {autoReplaceLocked ? "Tự thay khi khóa: BẬT" : "Tự thay khi khóa: TẮT"}
-                            </button>
-                            <button
-                              type="button"
-                              className="secondary compact"
-                              disabled={blocked || !current?.telemetry?.publicKey}
-                              onClick={() => {
-                                setError("");
-                                setSpareInput("");
-                                setSpareReplaceMode(false);
-                                setSparesOpen(true);
-                              }}
-                            >
-                              <Plus size={14} /> Nhập vào Database
-                            </button>
-                            <button
-                              type="button"
-                              className="secondary compact"
-                              disabled={blocked || !spareAccounts.length}
-                              onClick={() => issue({ action: "check_spares" })}
-                              title="Kiểm tra toàn bộ cookie trong Kho Dự Phòng xem còn bao nhiêu acc sống, loại acc bị khóa"
-                            >
-                              <RefreshCw size={14} /> Kiểm tra DB
-                            </button>
-                            <button
-                              type="button"
-                              className="primary compact"
-                              disabled={blocked || emptyProfilesCount === 0 || usableSpareCount === 0}
-                              onClick={() => issue({ action: "replace_from_spares" })}
-                              title={
-                                emptyProfilesCount === 0
-                                  ? "Chưa có tab nào trống tài khoản"
-                                  : `Thay acc dự phòng vào ${emptyProfilesCount} tab trống & mở lại`
-                              }
-                            >
-                              <ArrowRight size={14} /> Thay {emptyProfilesCount > 0 ? `${emptyProfilesCount} ô trống` : "ô trống"}
-                            </button>
-                            {invalidSpareCount > 0 && (
-                              <button
-                                type="button"
-                                className="row-action"
-                                style={{ color: "#f2cb73", borderColor: "#f2cb7344" }}
-                                disabled={blocked}
-                                onClick={() => issue({ action: "manage_spares", targetId: "__invalid__" })}
-                              >
-                                Xóa {invalidSpareCount} hết hạn
-                              </button>
-                            )}
-                            {spareAccounts.length > 0 && (
-                              <button
-                                type="button"
-                                className="row-action"
-                                style={{ color: "#f29494", borderColor: "#f2949433" }}
-                                disabled={blocked}
-                                onClick={() => issue({ action: "manage_spares", force: true })}
-                                title="Xóa toàn bộ tài khoản trong Kho Dự Phòng"
-                              >
-                                <Trash2 size={13} /> Xóa kho
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {spareAccounts.length > 0 && (
-                          <div className="account-list" style={{ gap: 6, maxHeight: 260, overflowY: "auto" }}>
-                            {spareAccounts.map((sp, idx) => (
-                              <div
-                                key={sp.id}
-                                className="account-row"
-                                style={{ padding: "8px 12px", background: "rgba(18, 22, 31, 0.72)" }}
-                              >
-                                <div className="noka-icon" style={{ width: 28, height: 28, fontSize: 12 }}>
-                                  #{idx + 1}
-                                </div>
-                                <div className="account-info">
-                                  <b>{sp.username || "(Chỉ có cookie)"}</b>
-                                  <div className="status-badges">
-                                    {sp.hasCookie && <span className="status-pill blue">Có Cookie</span>}
-                                    {sp.hasPassword && <span className="status-pill gray">Có TK/MK</span>}
-                                    {sp.status === "valid" ? (
-                                      <span className="status-pill green">Còn sống</span>
-                                    ) : sp.status === "invalid" ? (
-                                      <span className="status-pill red">Hết hạn (401)</span>
-                                    ) : (
-                                      <span className="status-pill gray">Chưa kiểm tra</span>
-                                    )}
-                                  </div>
-                                  {sp.statusMessage && (
-                                    <small style={{ color: sp.status === "invalid" ? "#f29494" : undefined }}>
-                                      {sp.statusMessage}
-                                    </small>
-                                  )}
-                                </div>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                  <button
-                                    type="button"
-                                    className="row-action"
-                                    style={{ color: "#f29494", borderColor: "#f2949433" }}
-                                    disabled={blocked}
-                                    onClick={() => issue({ action: "manage_spares", targetId: sp.id })}
-                                  >
-                                    <Trash2 size={13} /> Xóa
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
 
                       <div
                         style={{
