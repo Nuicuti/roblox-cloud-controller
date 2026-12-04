@@ -2112,7 +2112,9 @@ class WatchdogEngine(
             "add_spares" -> {
                 val records = crypto.decryptSpareAccounts(command.getJSONObject("sealed"))
                 val replaceAll = command.optBoolean("force", false)
-                val fillEmpty = if (command.has("enabled")) command.getBoolean("enabled") else false
+                val explicitFillChoice = if (command.has("enabled")) command.getBoolean("enabled") else null
+                val fillEmpty = explicitFillChoice == true
+                val allowAutoLocked = explicitFillChoice != false && autoReplaceLocked
                 if (replaceAll) spareAccounts.clear()
                 var addedCount = 0
                 var skippedLocked = 0
@@ -2134,11 +2136,11 @@ class WatchdogEngine(
                     addedCount++
                 }
                 val autoReplaced = mutableListOf<String>()
-                if ((fillEmpty || autoReplaceLocked) && spareAccounts.isNotEmpty()) {
+                if ((fillEmpty || allowAutoLocked) && spareAccounts.isNotEmpty()) {
                     val waitingTargets = profiles.values
                         .filter { p ->
                             profileNeedsSpareLocked(p) &&
-                                (fillEmpty || p.error?.contains("bị khóa") == true || p.cookieStatus == "invalid")
+                                (fillEmpty || (allowAutoLocked && (p.error?.contains("bị khóa") == true || p.cookieStatus == "invalid")))
                         }
                         .sortedBy { it.slot }
                     if (waitingTargets.isNotEmpty()) {
