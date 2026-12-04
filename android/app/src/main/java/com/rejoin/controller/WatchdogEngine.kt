@@ -527,6 +527,19 @@ class WatchdogEngine(
         return "Kho dự phòng còn $usableCount/${spareAccounts.size} acc dùng được ($detail)."
     }
 
+    private fun profileNeedsSpareLocked(p: CloneProfile): Boolean {
+        if (effectiveAccountFor(p) == null) return true
+        if (p.cookieStatus == "invalid" || p.loginStatus == "locked") {
+            val aliveInGame = try {
+                android.running(p.packageName) && android.udpPeers(p.packageName).isNotEmpty()
+            } catch (_: Exception) {
+                false
+            }
+            return !aliveInGame
+        }
+        return false
+    }
+
     private fun assignSpareAccountToProfile(
         pkg: String,
         nowMs: Long,
@@ -1276,7 +1289,7 @@ class WatchdogEngine(
             throw AgentException("Tài khoản ${locked.username.ifEmpty { profile.label }} đang bị khóa (${locked.reason}) — đã đăng xuất và chặn đăng nhập lại.")
         }
         val acc = effectiveAccountFor(profile)
-        val hasVaultCookie = acc != null && acc.cookie.isNotEmpty()
+        val hasVaultCookie = acc != null && acc.cookie.isNotEmpty() && profile.cookieStatus != "invalid"
         val loggedOutManual = leaveTap == null && (
             (!hasVaultCookie && (
                 profile.loginStatus == "logged_out" ||
@@ -2124,8 +2137,8 @@ class WatchdogEngine(
                 if ((fillEmpty || autoReplaceLocked) && spareAccounts.isNotEmpty()) {
                     val waitingTargets = profiles.values
                         .filter { p ->
-                            effectiveAccountFor(p) == null &&
-                                (fillEmpty || p.error?.contains("bị khóa") == true)
+                            profileNeedsSpareLocked(p) &&
+                                (fillEmpty || p.error?.contains("bị khóa") == true || p.cookieStatus == "invalid")
                         }
                         .sortedBy { it.slot }
                     if (waitingTargets.isNotEmpty()) {
@@ -2154,7 +2167,7 @@ class WatchdogEngine(
                 }
                 saveAccounts()
                 saveState()
-                val emptyClones = profiles.values.count { effectiveAccountFor(it) == null }
+                val emptyClones = profiles.values.count { profileNeedsSpareLocked(it) }
                 val skipNote = if (skippedLocked > 0) " (bỏ qua $skippedLocked acc đang bị khóa)" else ""
                 val autoNote = if (autoReplaced.isNotEmpty()) {
                     " · Tự thay & đang mở ${autoReplaced.size} tab (${autoReplaced.joinToString("; ")})"
@@ -2175,10 +2188,13 @@ class WatchdogEngine(
                     "$resMsg và mở tab."
                 } else {
                     val emptyTargets = profiles.values
-                        .filter { effectiveAccountFor(it) == null }
+                        .filter { profileNeedsSpareLocked(it) }
                         .sortedBy { it.slot }
                     if (emptyTargets.isEmpty()) {
-                        throw AgentException("Không có tab clone nào đang trống / bị cách ly để thay.")
+                        val exHint = if (excludedPackages.isNotEmpty()) {
+                            " (đang ẩn ${excludedPackages.size} tab đã xóa — bấm Khôi phục tab đã xóa nếu muốn dùng thêm tab)"
+                        } else ""
+                        throw AgentException("Không có tab clone nào đang trống, hết hạn cookie hoặc bị cách ly để thay$exHint.")
                     }
                     val cfg = effectiveConfig()
                     val useQueue = emptyTargets.size > 1 && cfg.delayBetweenClonesSec > 0
@@ -2255,6 +2271,9 @@ class WatchdogEngine(
             val msg = e.message ?: "Lỗi nạp cookie"
             if ("401" in msg) {
                 p.cookieStatus = "invalid"
+                p.loginStatus = "logged_out"
+                p.healthState = "auth_required"
+                p.healthMessage = msg
             } else {
                 p.sqliteStatus = "failed"
             }

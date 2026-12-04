@@ -1765,4 +1765,88 @@ class WatchdogEngineTest {
         assertEquals("AutoSpareUser", engine.profiles["premium.nokaA"]?.username)
         assertTrue(launchedTargets.any { it.first == "premium.nokaA" && it.second == "104067066727140" })
     }
+
+    @Test
+    fun `replace_from_spares replaces expired HTTP 401 cookie slot even when account record is still attached`() {
+        val dir = tempFolder.newFolder("replace-expired-cookie")
+        val crypto = CryptoStore(dir)
+        val launched = mutableListOf<String>()
+
+        val dev = object : AndroidDevice {
+            override fun packages() = listOf("premium.nokaA", "premium.nokaD")
+            override fun running(pkg: String) = true
+            override fun tasks() = ""
+            override fun windows() = ""
+            override fun surfaces() = ""
+            override fun uiTreeXml() = ""
+            override fun accessibilityTexts(): Map<String, List<String>>? = null
+            override fun udpPeers(pkg: String) = if (pkg == "premium.nokaA") setOf(UdpPeer("01020304", 53640)) else emptySet()
+            override fun windowChecks(pkg: String, uiXml: String?, tasksText: String?, windowsText: String?, surfaceText: String?) =
+                WindowChecks(true, true, true, true)
+            override fun displaySize() = 1280 to 720
+            override fun freeformSupported() = true
+            override fun open(pkg: String, freeform: Boolean, placeId: String, jobId: String) { launched.add(pkg) }
+            override fun close(pkg: String) {}
+            override fun resize(pkg: String, bounds: RectBounds, launch: Boolean, placeId: String, jobId: String): Int {
+                if (launch) launched.add(pkg)
+                return 1
+            }
+            override fun setFreeformFlags(enabled: Boolean, previousBackup: Map<String, String>?) = emptyMap<String, String>()
+            override fun deviceInfo() = "Redfinger Test" to "12"
+        }
+
+        val engine = WatchdogEngine(
+            storageDir = dir,
+            android = dev,
+            crypto = crypto,
+            cookieWriter = { acc ->
+                if (acc.cookie == "_|WARNING:dead_401") {
+                    throw AgentException("Roblox xác nhận cookie đã hết hạn hoặc không hợp lệ (HTTP 401).")
+                }
+                CookieInstaller.InstallResult("valid", "OK")
+            },
+            spareChecker = { _ -> CookieInstaller.AccountCheckResult("valid", "FreshSpareUser") },
+        )
+        engine.scan()
+        engine.execute(
+            JSONObject().put("action", "set_accounts").put(
+                "sealed",
+                sealTestAccounts(
+                    crypto,
+                    listOf(
+                        mapOf("package" to "premium.nokaA", "username" to "HealthyUser", "password" to "", "cookie" to "_|WARNING:good_a"),
+                        mapOf("package" to "premium.nokaD", "username" to "DeadCookieUser", "password" to "pw", "cookie" to "_|WARNING:dead_401"),
+                    ),
+                ),
+            ),
+        )
+        try {
+            engine.execute(JSONObject().put("action", "login").put("package", "premium.nokaD"))
+            fail("Expected HTTP 401 failure")
+        } catch (_: AgentException) {
+        }
+        assertEquals("invalid", engine.profiles["premium.nokaD"]?.cookieStatus)
+        assertEquals("logged_out", engine.profiles["premium.nokaD"]?.loginStatus)
+
+        engine.execute(
+            JSONObject()
+                .put("action", "add_spares")
+                .put("enabled", false)
+                .put(
+                    "sealed",
+                    sealTestAccounts(
+                        crypto,
+                        listOf(mapOf("package" to "", "username" to "FreshSpareUser", "password" to "", "cookie" to "_|WARNING:fresh_spare")),
+                    ),
+                ),
+        )
+        assertEquals(1, engine.spareAccounts.size)
+
+        val repMsg = engine.execute(JSONObject().put("action", "replace_from_spares"), nowMs = 30_000)
+        assertTrue(repMsg.contains("FreshSpareUser"))
+        assertEquals("FreshSpareUser", engine.profiles["premium.nokaD"]?.username)
+        assertEquals("valid", engine.profiles["premium.nokaD"]?.cookieStatus)
+        assertEquals(0, engine.spareAccounts.size)
+        assertTrue(launched.contains("premium.nokaD"))
+    }
 }

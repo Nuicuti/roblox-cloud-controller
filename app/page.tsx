@@ -192,7 +192,16 @@ export default function Dashboard() {
   const usableSpareCount = spareAccounts.filter(a => a.status !== "invalid").length;
   const validSpareCount = spareAccounts.filter(a => a.status === "valid").length;
   const invalidSpareCount = spareAccounts.filter(a => a.status === "invalid").length;
-  const emptyProfilesCount = profiles.filter(p => !p.hasAccount && !(p.hasCookie ?? false)).length;
+  const isProfileNeedingSpare = (p: Profile) =>
+    !p.inGameOnline &&
+    ((!p.hasAccount && !(p.hasCookie ?? false)) ||
+      p.cookieStatus === "invalid" ||
+      p.loginStatus === "locked");
+  const canShowRowSpareReplace = (p: Profile) =>
+    isProfileNeedingSpare(p) ||
+    (!p.inGameOnline && (p.loginStatus === "logged_out" || p.healthState === "auth_required"));
+  const emptyProfilesCount = profiles.filter(isProfileNeedingSpare).length;
+  const excludedCount = current?.telemetry?.excludedCount ?? 0;
   const autoReplaceLocked = current?.telemetry?.autoReplaceLocked !== false;
   const activeCount = profiles.filter(p => p.enabled).length || profiles.length;
   const smartGrid = suggestGrid(activeCount);
@@ -1201,12 +1210,16 @@ export default function Dashboard() {
                               disabled={blocked || emptyProfilesCount === 0 || usableSpareCount === 0}
                               onClick={() => issue({ action: "replace_from_spares" })}
                               title={
-                                emptyProfilesCount === 0
-                                  ? "Chưa có tab nào trống tài khoản"
-                                  : `Thay acc dự phòng vào ${emptyProfilesCount} tab trống & mở lại`
+                                usableSpareCount === 0
+                                  ? "Kho Dự Phòng đang trống — bấm '+ Nhập vào Database' để thêm acc"
+                                  : emptyProfilesCount === 0
+                                    ? excludedCount > 0
+                                      ? `Chưa có tab nào trống/hết hạn (đang ẩn ${excludedCount} tab đã xóa — bấm 'Khôi phục ${excludedCount} tab đã xóa' nếu muốn dùng thêm)`
+                                      : "Tất cả tab hiện tại đều đã có tài khoản hoạt động (hoặc dùng nút 'Thay acc DB' ở từng dòng nếu cần đổi)"
+                                    : `Thay acc dự phòng vào ${emptyProfilesCount} tab trống / hết hạn cookie & mở lại`
                               }
                             >
-                              <ArrowRight size={14} /> Thay {emptyProfilesCount > 0 ? `${emptyProfilesCount} ô trống` : "ô trống"}
+                              <ArrowRight size={14} /> Thay {emptyProfilesCount > 0 ? `${emptyProfilesCount} ô trống/lỗi` : "ô trống"}
                             </button>
                             {invalidSpareCount > 0 && (
                               <button
@@ -1390,7 +1403,7 @@ export default function Dashboard() {
                               </div>
 
                               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, justifyContent: "flex-end" }}>
-                                {!(profile.hasAccount || profile.hasCookie) && (
+                                {canShowRowSpareReplace(profile) && (
                                   <button
                                     className="row-action"
                                     style={{
