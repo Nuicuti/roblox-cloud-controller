@@ -531,7 +531,7 @@ class WatchdogEngine(
         if (effectiveAccountFor(p) == null) return true
         if (p.cookieStatus == "invalid" || p.loginStatus == "locked") {
             val aliveInGame = try {
-                android.running(p.packageName) && android.udpPeers(p.packageName).isNotEmpty()
+                android.running(p.packageName) && (android.udpPeers(p.packageName)?.isNotEmpty() == true)
             } catch (_: Exception) {
                 false
             }
