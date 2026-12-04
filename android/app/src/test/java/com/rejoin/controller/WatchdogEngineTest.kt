@@ -573,6 +573,8 @@ class WatchdogEngineTest {
 
         engine.execute(JSONObject().put("action", "remove_profile").put("package", "free.nokaF"))
         assertEquals(initialCount - 2, engine.profiles.size)
+        val dupMsg = engine.execute(JSONObject().put("action", "remove_profile").put("package", "free.nokaF"))
+        assertTrue(dupMsg.contains("đã được xóa"))
 
         // Persist and reload; scan must NOT revive removed packages automatically.
         val reloaded = WatchdogEngine(storageDir = dir, android = fa, crypto = crypto)

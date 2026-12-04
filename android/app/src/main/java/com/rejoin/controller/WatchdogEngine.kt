@@ -1577,14 +1577,21 @@ class WatchdogEngine(
             }
             "remove_profile" -> {
                 val pkg = command.getString("package")
-                val p = requireProfile(pkg)
+                if (!ConfigLimits.isAllowedPackage(pkg)) throw AgentException("Package không hợp lệ.")
+                val p = profiles[pkg]
+                if (p == null) {
+                    if (pkg in excludedPackages) {
+                        return@execute "Tab này đã được xóa khỏi danh sách (${profiles.size} tab còn lại)."
+                    }
+                    throw AgentException("Bản clone chưa được quét và thêm vào quản lý.")
+                }
                 launchQueue.removeAll { it.packageName == pkg }
                 health.remove(pkg)
-                android.close(pkg)
                 profiles.remove(pkg)
                 excludedPackages.add(pkg)
                 compactGridAndSlots()
                 saveState()
+                android.close(pkg)
                 "Đã đóng và xóa ${p.label} khỏi danh sách (${profiles.size} tab còn lại)."
             }
             "restore_profiles" -> {

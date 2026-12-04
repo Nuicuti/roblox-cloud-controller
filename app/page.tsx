@@ -181,6 +181,7 @@ export default function Dashboard() {
   const [showRejoinAdvanced, setShowRejoinAdvanced] = useState(false);
   const [showExtraBatch, setShowExtraBatch] = useState(false);
   const [serverQuickInput, setServerQuickInput] = useState("");
+  const [removingPkgs, setRemovingPkgs] = useState<Record<string, number>>({});
 
   const current = devices.find(d => d.id === selected) ?? devices[0];
   const profiles = Object.values(current?.telemetry?.profiles ?? {}).sort((a, b) =>
@@ -208,6 +209,28 @@ export default function Dashboard() {
   const online = isOnline(current?.telemetry?.lastSeen);
   const results = Object.values(current?.results ?? {}).sort((a, b) => b.createdAt - a.createdAt);
   const hasActiveCommand = results.slice(0, 3).some(r => r.status === "queued" || r.status === "running");
+  const hasActiveRemove = results.slice(0, 4).some(r => r.action === "remove_profile" && (r.status === "queued" || r.status === "running"));
+
+  useEffect(() => {
+    setRemovingPkgs(prev => {
+      const entries = Object.entries(prev);
+      if (entries.length === 0) return prev;
+      const present = new Set(profiles.map(p => p.package));
+      const now = Date.now();
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [pkg, ts] of entries) {
+        if (present.has(pkg) && now - ts < 30_000 && hasActiveRemove) {
+          next[pkg] = ts;
+        } else if (present.has(pkg) && now - ts < 4_000) {
+          next[pkg] = ts;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [profiles, hasActiveRemove]);
 
   useEffect(() => {
     const saved = current?.telemetry?.grid;
@@ -1474,11 +1497,14 @@ export default function Dashboard() {
                                 <button
                                   className="row-action"
                                   style={{ color: "#f29494", borderColor: "#f2949433" }}
-                                  disabled={blocked}
-                                  onClick={() => issue({ action: "remove_profile", package: profile.package })}
+                                  disabled={blocked || Boolean(removingPkgs[profile.package])}
+                                  onClick={() => {
+                                    setRemovingPkgs(prev => ({ ...prev, [profile.package]: Date.now() }));
+                                    issue({ action: "remove_profile", package: profile.package });
+                                  }}
                                   title="Tắt hẳn và xóa tab này khỏi danh sách quản lý (giảm RAM/chống crash)"
                                 >
-                                  <Trash2 size={13} /> Xóa
+                                  <Trash2 size={13} /> {removingPkgs[profile.package] ? "Đang xóa..." : "Xóa"}
                                 </button>
                               </div>
                             </div>

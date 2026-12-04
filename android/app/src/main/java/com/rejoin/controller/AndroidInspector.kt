@@ -1924,16 +1924,8 @@ class RootAndroidDevice(private val context: Context) : AndroidDevice {
     }
 
     override fun close(pkg: String) {
-        if (isNativeFloatingApp(pkg) && running(pkg)) {
-            val inText = inputDump()
-            if (AndroidInspector.parseInputNokaWindows(inText, pkg)?.mainFrame != null) {
-                tryTapNokaBarButton(pkg, NokaBarButton.CLOSE, focusFirst = true)
-                Thread.sleep(250)
-            }
-        }
-        if (running(pkg)) {
-            RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 10)
-        }
+        if (!ConfigLimits.isAllowedPackage(pkg)) return
+        RootShell.run(listOf("/system/bin/am", "force-stop", "--user", "0", pkg), check = false, timeoutSec = 6)
     }
 
     override fun closeAll(pkgs: Collection<String>): Int {
