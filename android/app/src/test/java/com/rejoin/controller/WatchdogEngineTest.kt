@@ -1822,7 +1822,7 @@ class WatchdogEngineTest {
         )
         try {
             engine.execute(JSONObject().put("action", "login").put("package", "premium.nokaD"))
-            fail("Expected HTTP 401 failure")
+            org.junit.Assert.fail("Expected HTTP 401 failure")
         } catch (_: AgentException) {
         }
         assertEquals("invalid", engine.profiles["premium.nokaD"]?.cookieStatus)
